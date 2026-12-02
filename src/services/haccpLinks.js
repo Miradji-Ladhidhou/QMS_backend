@@ -2,12 +2,18 @@ import { supabase } from './supabase.js';
 import { filterViewableByCategory } from '../middleware/genericCategoryPermissions.js';
 
 // Ce qu'un plan HACCP peut référencer : le fournisseur des matières premières, la formation que doivent
-// avoir suivie les opérateurs. Voir riskLinks.js (même mécanique).
+// avoir suivie les opérateurs et les audits de vérification. Voir riskLinks.js (même mécanique).
 export const HACCP_LINK_KINDS = {
   supplier: { column: 'supplier_id', table: 'suppliers', select: 'id, name', title: (row) => row.name, href: (row) => `/suppliers/${row.id}`, label: 'Fournisseur' },
   training: { column: 'training_id', table: 'trainings', select: 'id, title', title: (row) => row.title, href: () => '/trainings', label: 'Formation requise' },
+  audit: { column: 'audit_id', table: 'audits', select: 'id, title', title: (row) => row.title, href: (row) => `/audits/${row.id}`, label: 'Audit' },
 };
 export const HACCP_LINK_KIND_KEYS = Object.keys(HACCP_LINK_KINDS);
+export const HACCP_LINK_TABLES = {
+  supplier: 'haccp_plan_links',
+  training: 'haccp_plan_links',
+  audit: 'haccp_plan_audit_links',
+};
 
 const withCategory = (config) => `${config.select}, category_id, category:categories(id, is_restricted)`;
 
@@ -30,18 +36,35 @@ export async function listHaccpLinkCandidates(tenantId, kind, viewer) {
 }
 
 export async function fetchHaccpLinks(tenantId, planId, viewer) {
-  const { data, error } = await supabase
-    .from('haccp_plan_links')
-    .select('id, supplier_id, training_id, created_at')
-    .eq('tenant_id', tenantId)
-    .eq('plan_id', planId)
-    .order('created_at', { ascending: true });
-  if (error) throw new Error(error.message);
+  const [existingResult, auditResult] = await Promise.all([
+    supabase
+      .from('haccp_plan_links')
+      .select('id, supplier_id, training_id, created_at')
+      .eq('tenant_id', tenantId)
+      .eq('plan_id', planId)
+      .order('created_at', { ascending: true }),
+    supabase
+      .from('haccp_plan_audit_links')
+      .select('id, audit_id, created_at')
+      .eq('tenant_id', tenantId)
+      .eq('plan_id', planId)
+      .order('created_at', { ascending: true }),
+  ]);
+  if (existingResult.error) throw new Error(existingResult.error.message);
+  if (auditResult.error) throw new Error(auditResult.error.message);
 
   const resolved = [];
-  for (const link of data) {
-    const kind = HACCP_LINK_KIND_KEYS.find((key) => link[HACCP_LINK_KINDS[key].column]);
-    if (!kind) continue;
+  const links = [
+    ...(existingResult.data || []).flatMap((link) =>
+      ['supplier', 'training']
+        .filter((kind) => link[HACCP_LINK_KINDS[kind].column])
+        .map((kind) => ({ ...link, kind }))
+    ),
+    ...(auditResult.data || []).map((link) => ({ ...link, kind: 'audit' })),
+  ].sort((a, b) => a.created_at.localeCompare(b.created_at));
+
+  for (const link of links) {
+    const { kind } = link;
     const config = HACCP_LINK_KINDS[kind];
     const target = await findHaccpLinkTarget(tenantId, kind, link[config.column], viewer);
     if (!target) continue;

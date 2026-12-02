@@ -4,7 +4,7 @@ const ACTIONS = [
   ['problem_guide', /^\/api\/ai\/problem-guide-search$/],
   ['capas', /^\/api\/ai\/capa-suggestion$/],
   ['risks', /^\/api\/(?:ai\/risk-treatment-suggestion|risks\/service-suggestion)$/],
-  ['haccp', /^\/api\/(?:ai\/haccp-(?:surveillance|significance|ccp)-suggestion|haccp\/steps\/[^/]+\/hazard-suggestion)$/],
+  ['haccp', /^\/api\/(?:ai\/haccp-(?:surveillance|significance|ccp)-suggestion|haccp\/steps\/[^/]+\/hazard-suggestion|haccp\/plans\/[^/]+\/assistant\/[1-9]|haccp\/plans\/[^/]+\/assistant\/1[0-2])$/],
   ['qqoqccp', /^\/api\/qqoqccp\/[^/]+\/generate$/],
   ['pdca', /^\/api\/pdca\/[^/]+\/generate$/],
   ['audits', /^\/api\/audits\/[^/]+\/checklist\/generate$/],

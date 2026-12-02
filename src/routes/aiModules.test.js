@@ -39,6 +39,14 @@ it('ne considère que les endpoints POST IA et tolère la barre finale', () => {
   expect(aiModuleForRequest({ method: 'POST', baseUrl: '/api', path: '/capas' })).toBeNull();
 });
 
+it('rattache l’assistante des 12 étapes au module IA HACCP', () => {
+  expect(aiModuleForRequest({
+    method: 'POST',
+    baseUrl: '/api',
+    path: '/haccp/plans/00000000-0000-4000-8000-000000000001/assistant/12',
+  })).toBe('haccp');
+});
+
 it('refuse les clés inconnues, valeurs null et les configurations non booléennes en base', async () => {
   const tenant = await fixture();
   for (const ai_modules of [{ extra: false }, { haccp: 'false' }, { haccp: null }, [], null]) {

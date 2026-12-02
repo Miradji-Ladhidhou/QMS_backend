@@ -1,6 +1,7 @@
 import { validateHaccpAiSuggestions } from './haccpAiValidation.js';
 
 const text = (value) => typeof value === 'string' && value.trim().length > 0;
+const boundedText = (value, max) => text(value) && value.length <= max;
 const texts = (value) => Array.isArray(value) && value.every(text);
 const rating = (value) => Number.isInteger(value) && value >= 1 && value <= 5;
 const priorities = ['low', 'medium', 'high', 'critical'];
@@ -22,6 +23,16 @@ export function validAiResult(endpoint, value, input = {}) {
   if (endpoint.endsWith('/risk-treatment-suggestion')) return text(value.treatment_plan) && rating(value.residual_likelihood) && rating(value.residual_impact);
   if (endpoint.endsWith('/hazard-suggestion')) return Array.isArray(value.hazards) && value.hazards.length > 0
     && value.hazards.every((hazard) => text(hazard.description) && ['biological', 'chemical', 'physical', 'allergen'].includes(hazard.hazard_type) && rating(hazard.likelihood) && rating(hazard.severity));
+  if (/\/haccp\/plans\/[^/]+\/assistant\/(?:[1-9]|1[0-2])$/.test(endpoint)) {
+    const stepNumber = endpoint.match(/\/assistant\/([1-9]|1[0-2])$/)?.[1];
+    return value.prompt_version === `haccp-step-${stepNumber}-v1`
+      && boundedText(value.answer, 5000) && boundedText(value.uncertainty, 2000)
+      && Array.isArray(value.suggestions) && value.suggestions.length <= 3
+      && value.suggestions.every((suggestion) =>
+        boundedText(suggestion.title, 200) && boundedText(suggestion.text, 1500) && boundedText(suggestion.rationale, 1500)
+        && boundedText(suggestion.uncertainty, 1000) && boundedText(suggestion.source_guidance, 1000)
+      );
+  }
   if (endpoint.endsWith('/haccp-significance-suggestion')) return typeof value.is_significant === 'boolean'
     && ['undetermined', 'prp', 'ccp', 'process_change'].includes(value.control_type) && text(value.justification) && text(value.decision_justification);
   if (endpoint.endsWith('/haccp-ccp-suggestion')) return [

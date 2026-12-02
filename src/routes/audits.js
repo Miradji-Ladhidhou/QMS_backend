@@ -152,6 +152,44 @@ router.get('/:id/xlsx', async (req, res) => {
   res.send(Buffer.from(buffer));
 });
 
+// GET /api/audits/:id/haccp-plans — plans HACCP visibles associés à cet audit.
+router.get('/:id/haccp-plans', async (req, res) => {
+  const { data: audit, error: auditError } = await supabase
+    .from('audits')
+    .select('id, category_id')
+    .eq('tenant_id', req.tenantId)
+    .eq('id', req.params.id)
+    .maybeSingle();
+  if (auditError || !audit) return res.status(404).json({ error: 'Audit introuvable.' });
+
+  const auditVisible = await hasGenericCategoryPermission({
+    tenantId: req.tenantId,
+    userId: req.user.id,
+    userRole: req.userRole,
+    categoryId: audit.category_id,
+    permission: 'view',
+  });
+  if (!auditVisible) return res.status(404).json({ error: 'Audit introuvable.' });
+
+  const { data: links, error } = await supabase
+    .from('haccp_plan_audit_links')
+    .select('id, plan:haccp_plans!inner(id, title, category_id, category:categories(id, is_restricted))')
+    .eq('tenant_id', req.tenantId)
+    .eq('audit_id', audit.id);
+  if (error) return res.status(500).json({ error: 'Impossible de récupérer les plans HACCP liés.' });
+
+  const visible = await filterViewableByCategory({
+    userId: req.user.id,
+    userRole: req.userRole,
+    items: (links || []).map((link) => ({
+      ...link,
+      category_id: link.plan.category_id,
+      category: link.plan.category,
+    })),
+  });
+  res.json(visible.map(({ id, plan }) => ({ id, plan_id: plan.id, title: plan.title, href: `/haccp/${plan.id}` })));
+});
+
 // GET /api/audits/:id — détail avec ses constats (findings), CAPA liée résolue pour chacun.
 router.get('/:id', async (req, res) => {
   const { data: audit, error } = await supabase

@@ -658,28 +658,86 @@ describe('Liens d’un plan et formations des opérateurs', () => {
     const { plan } = await buildPlan(tenant);
     const supplier = await request(app).post('/api/suppliers').set(auth(tenant.admin.token)).send({ name: 'Laiterie du Sud' });
     const training = await request(app).post('/api/trainings').set(auth(tenant.admin.token)).send({ title: 'Hygiène — chaîne du froid' });
+    const audit = await request(app).post('/api/audits').set(auth(tenant.admin.token)).send({ title: 'Vérification du plan HACCP', planned_date: '2026-09-01' });
     const foreign = await request(app).post('/api/suppliers').set(auth(other.admin.token)).send({ name: 'Étranger' });
+    const foreignAudit = await request(app).post('/api/audits').set(auth(other.admin.token)).send({ title: 'Audit étranger', planned_date: '2026-09-01' });
     const link = (kind, id, token = tenant.admin.token) => request(app).post(`/api/haccp/plans/${plan.id}/links`).set(auth(token)).send({ kind, ref_id: id });
 
     expect((await link('supplier', supplier.body.id)).status).toBe(201);
-    const last = await link('training', training.body.id);
-    expect(last.body.map((item) => [item.kind, item.title])).toEqual([
+    expect((await link('training', training.body.id)).status).toBe(201);
+    const last = await link('audit', audit.body.id);
+    expect(last.body.map((item) => [item.kind, item.title]).sort()).toEqual([
+      ['audit', 'Vérification du plan HACCP'],
       ['supplier', 'Laiterie du Sud'],
       ['training', 'Hygiène — chaîne du froid'],
-    ]);
+    ].sort());
+    expect((await link('audit', audit.body.id)).status).toBe(409);
     expect((await link('supplier', supplier.body.id)).status).toBe(409);
     expect((await link('supplier', foreign.body.id)).status).toBe(404);
-    expect((await link('audit', supplier.body.id)).status).toBe(400);
+    expect((await link('audit', foreignAudit.body.id)).status).toBe(404);
+    expect((await link('audit', supplier.body.id)).status).toBe(404);
     expect((await link('supplier', supplier.body.id, tenant.users[0].token)).status).toBe(403);
 
-    expect((await request(app).get(`/api/haccp/plans/${plan.id}/links`).set(auth(tenant.users[0].token))).body).toHaveLength(2);
+    expect((await request(app).get(`/api/haccp/plans/${plan.id}/links`).set(auth(tenant.users[0].token))).body).toHaveLength(3);
     expect((await request(app).get(`/api/haccp/plans/${plan.id}/links`).set(auth(other.admin.token))).status).toBe(404);
     expect((await request(app).get('/api/haccp/link-candidates?kind=supplier').set(auth(tenant.admin.token))).body).toEqual([{ id: supplier.body.id, title: 'Laiterie du Sud' }]);
+    expect((await request(app).get('/api/haccp/link-candidates?kind=audit').set(auth(tenant.admin.token))).body).toEqual([{ id: audit.body.id, title: 'Vérification du plan HACCP' }]);
     expect((await request(app).get('/api/haccp/link-candidates?kind=kpi').set(auth(tenant.admin.token))).status).toBe(400);
 
-    const linkId = last.body[0].id;
-    expect((await request(app).delete(`/api/haccp/plans/${plan.id}/links/${linkId}`).set(auth(tenant.admin.token))).status).toBe(204);
-    expect((await request(app).delete(`/api/haccp/plans/${plan.id}/links/${linkId}`).set(auth(tenant.admin.token))).status).toBe(404);
+    const auditLink = last.body.find((item) => item.kind === 'audit');
+    const linkedPlans = await request(app).get(`/api/audits/${audit.body.id}/haccp-plans`).set(auth(tenant.admin.token));
+    expect(linkedPlans.status).toBe(200);
+    expect(linkedPlans.body).toEqual([{ id: auditLink.id, plan_id: plan.id, title: plan.title, href: `/haccp/${plan.id}` }]);
+    expect((await request(app).get(`/api/audits/${audit.body.id}/haccp-plans`).set(auth(tenant.users[0].token))).body).toEqual(linkedPlans.body);
+    expect((await request(app).get(`/api/audits/${audit.body.id}/haccp-plans`).set(auth(other.admin.token))).status).toBe(404);
+
+    expect((await request(app).delete(`/api/haccp/plans/${plan.id}/links/${auditLink.id}`).set(auth(tenant.admin.token))).status).toBe(204);
+    expect((await request(app).get(`/api/audits/${audit.body.id}/haccp-plans`).set(auth(tenant.admin.token))).body).toEqual([]);
+    expect((await request(app).delete(`/api/haccp/plans/${plan.id}/links/${auditLink.id}`).set(auth(tenant.admin.token))).status).toBe(404);
+  });
+
+  it('respecte les permissions de catégorie pour gérer un lien et masque un plan confidentiel depuis un audit', async () => {
+    const tenant = await newTenant({ extraUsers: [{ role: 'manager' }, { role: 'member' }] });
+    const [manager, member] = tenant.users;
+    const planCategory = await request(app)
+      .post('/api/module-categories')
+      .set(auth(tenant.admin.token))
+      .send({ resource_type: 'haccp_plan', name: 'Plans confidentiels', is_restricted: true })
+      .expect(201);
+    const plan = await buildPlan(tenant, { plan: { title: 'Plan protégé', category_id: planCategory.body.id } });
+    const audit = await request(app)
+      .post('/api/audits')
+      .set(auth(tenant.admin.token))
+      .send({ title: 'Audit de vérification', planned_date: '2026-09-01' })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/module-categories/${planCategory.body.id}/permissions`)
+      .set(auth(tenant.admin.token))
+      .send({ subject_type: 'user', subject_id: manager.id, can_view: true, can_edit: false })
+      .expect(201);
+
+    const link = (token) => request(app)
+      .post(`/api/haccp/plans/${plan.plan.id}/links`)
+      .set(auth(token))
+      .send({ kind: 'audit', ref_id: audit.body.id });
+    expect((await link(manager.token)).status).toBe(403);
+    expect((await request(app).get(`/api/haccp/plans/${plan.plan.id}/links`).set(auth(member.token))).status).toBe(404);
+
+    await request(app)
+      .post(`/api/module-categories/${planCategory.body.id}/permissions`)
+      .set(auth(tenant.admin.token))
+      .send({ subject_type: 'user', subject_id: manager.id, can_view: true, can_edit: true })
+      .expect(201);
+    const created = await link(manager.token);
+    expect(created.status).toBe(201);
+
+    const hiddenPlan = await request(app)
+      .get(`/api/audits/${audit.body.id}/haccp-plans`)
+      .set(auth(member.token))
+      .expect(200);
+    expect(hiddenPlan.body).toEqual([]);
+    expect((await request(app).delete(`/api/haccp/plans/${plan.plan.id}/links/${created.body[0].id}`).set(auth(manager.token))).status).toBe(204);
   });
 
   it('couverture de formation : valide / échue / échec / jamais suivie / dispensé pour les responsables de surveillance', async () => {

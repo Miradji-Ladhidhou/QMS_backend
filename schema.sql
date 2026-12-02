@@ -640,12 +640,20 @@ create table haccp_plans (
   product_description text,
   scope              text,
   team               text,
+  team_members       jsonb,
   prerequisites      text,
   intended_use       text,
   consumer_groups    text,
   product_characteristics text,
+  product_composition text,
+  product_packaging text,
+  product_shelf_life text,
+  product_storage_conditions text,
   flow_diagram_reference text,
   flow_diagram_verification text,
+  flow_diagram_confirmed_at date,
+  flow_diagram_confirmation_participants text,
+  flow_diagram_deviations text,
   no_ccp_justification text,
   validation_review_notes text,
   verification_review_notes text,
@@ -1857,6 +1865,184 @@ create table haccp_plan_links (
   created_at   timestamptz not null default now(),
   check (num_nonnulls(supplier_id, training_id) = 1)
 );
+
+-- Liens bidirectionnels entre plans HACCP et audits de vérification.
+create table haccp_plan_audit_links (
+  id         uuid primary key default gen_random_uuid(),
+  tenant_id  uuid not null references tenants (id) on delete cascade,
+  plan_id    uuid not null references haccp_plans (id) on delete cascade,
+  audit_id   uuid not null references audits (id) on delete cascade,
+  created_by uuid references users (id) on delete set null,
+  created_at timestamptz not null default now(),
+  unique (tenant_id, plan_id, audit_id)
+);
+
+create table haccp_workflow_progress (
+  id              uuid primary key default gen_random_uuid(),
+  tenant_id       uuid not null references tenants (id) on delete cascade,
+  plan_id         uuid not null references haccp_plans (id) on delete cascade,
+  methodology_step integer not null check (methodology_step between 1 and 12),
+  status          text not null default 'not_started'
+    check (status in ('not_started', 'in_progress', 'completed', 'validated')),
+  validated_by    uuid references users (id) on delete set null,
+  validated_at    timestamptz,
+  updated_by      uuid references users (id) on delete set null,
+  created_at      timestamptz not null default now(),
+  updated_at      timestamptz not null default now(),
+  unique (plan_id, methodology_step),
+  check ((status = 'validated') = (validated_at is not null))
+);
+
+create table haccp_workflow_overrides (
+  id                uuid primary key default gen_random_uuid(),
+  tenant_id         uuid not null references tenants (id) on delete cascade,
+  plan_id           uuid not null references haccp_plans (id) on delete cascade,
+  methodology_step  integer not null check (methodology_step between 1 and 12),
+  reason            text not null check (length(btrim(reason)) >= 8),
+  granted_by        uuid references users (id) on delete set null,
+  created_at        timestamptz not null default now()
+);
+
+create table haccp_ai_suggestion_decisions (
+  id                uuid primary key default gen_random_uuid(),
+  tenant_id         uuid not null references tenants (id) on delete cascade,
+  plan_id           uuid not null references haccp_plans (id) on delete cascade,
+  user_id           uuid not null references users (id) on delete cascade,
+  methodology_step  integer not null check (methodology_step between 1 and 12),
+  generation_id     uuid not null,
+  suggestion_index  integer not null check (suggestion_index >= 0),
+  status            text not null check (status in ('accepted', 'modified', 'rejected')),
+  applied_text      text,
+  created_at        timestamptz not null default now(),
+  check ((status = 'rejected' and applied_text is null)
+    or (status in ('accepted', 'modified') and length(btrim(applied_text)) > 0))
+);
+revoke all on haccp_ai_suggestion_decisions from anon, authenticated;
+grant select, insert on haccp_ai_suggestion_decisions to service_role;
+
+create or replace function haccp_invalidate_workflow_progress()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_old jsonb;
+  v_new jsonb;
+  v_tenant_id uuid;
+  v_plan_id uuid;
+  v_step integer;
+  v_source_id uuid;
+begin
+  v_old := case when tg_op = 'INSERT' then null else to_jsonb(old) end;
+  v_new := case when tg_op = 'DELETE' then null else to_jsonb(new) end;
+  v_tenant_id := coalesce((v_new ->> 'tenant_id')::uuid, (v_old ->> 'tenant_id')::uuid);
+  v_step := 1;
+
+  if tg_table_name = 'haccp_plans' then
+    v_plan_id := coalesce((v_new ->> 'id')::uuid, (v_old ->> 'id')::uuid);
+    if tg_op = 'UPDATE' then
+      if v_old -> 'team' is distinct from v_new -> 'team' then v_step := 1;
+      elsif v_old -> 'product_description' is distinct from v_new -> 'product_description'
+        or v_old -> 'product_characteristics' is distinct from v_new -> 'product_characteristics' then v_step := 2;
+      elsif v_old -> 'intended_use' is distinct from v_new -> 'intended_use'
+        or v_old -> 'consumer_groups' is distinct from v_new -> 'consumer_groups' then v_step := 3;
+      elsif v_old -> 'flow_diagram_reference' is distinct from v_new -> 'flow_diagram_reference' then v_step := 4;
+      elsif v_old -> 'flow_diagram_verification' is distinct from v_new -> 'flow_diagram_verification' then v_step := 5;
+      elsif v_old -> 'prerequisites' is distinct from v_new -> 'prerequisites' then v_step := 6;
+      elsif v_old -> 'validation_review_notes' is distinct from v_new -> 'validation_review_notes'
+        or v_old -> 'verification_review_notes' is distinct from v_new -> 'verification_review_notes' then v_step := 11;
+      elsif v_old -> 'review_date' is distinct from v_new -> 'review_date'
+        or v_old -> 'last_reviewed_at' is distinct from v_new -> 'last_reviewed_at'
+        or v_old -> 'last_reviewed_by' is distinct from v_new -> 'last_reviewed_by' then v_step := 11;
+      else
+        return new;
+      end if;
+    end if;
+  elsif tg_table_name = 'haccp_process_steps' then
+    v_plan_id := coalesce((v_new ->> 'plan_id')::uuid, (v_old ->> 'plan_id')::uuid);
+    v_step := 4;
+  elsif tg_table_name = 'haccp_hazards' then
+    v_source_id := coalesce((v_new ->> 'step_id')::uuid, (v_old ->> 'step_id')::uuid);
+    select plan_id into v_plan_id from public.haccp_process_steps
+      where id = v_source_id and tenant_id = v_tenant_id;
+    v_step := 6;
+    if tg_op = 'UPDATE'
+      and (v_old -> 'control_type' is distinct from v_new -> 'control_type'
+        or v_old -> 'decision_justification' is distinct from v_new -> 'decision_justification') then
+      v_step := 7;
+    end if;
+  elsif tg_table_name = 'haccp_ccps' then
+    v_source_id := coalesce((v_new ->> 'hazard_id')::uuid, (v_old ->> 'hazard_id')::uuid);
+    select s.plan_id into v_plan_id
+      from public.haccp_hazards h
+      join public.haccp_process_steps s on s.id = h.step_id and s.tenant_id = h.tenant_id
+      where h.id = v_source_id and h.tenant_id = v_tenant_id;
+    v_step := 7;
+    if tg_op = 'UPDATE' then
+      if v_old -> 'critical_limits' is distinct from v_new -> 'critical_limits'
+        or v_old -> 'limit_min' is distinct from v_new -> 'limit_min'
+        or v_old -> 'limit_max' is distinct from v_new -> 'limit_max'
+        or v_old -> 'limit_unit' is distinct from v_new -> 'limit_unit' then v_step := 8;
+      elsif v_old -> 'monitoring_procedure' is distinct from v_new -> 'monitoring_procedure'
+        or v_old -> 'monitoring_frequency' is distinct from v_new -> 'monitoring_frequency'
+        or v_old -> 'monitoring_responsible' is distinct from v_new -> 'monitoring_responsible' then v_step := 9;
+      elsif v_old -> 'corrective_action_procedure' is distinct from v_new -> 'corrective_action_procedure' then v_step := 10;
+      elsif v_old -> 'verification_procedure' is distinct from v_new -> 'verification_procedure'
+        or v_old -> 'verification_frequency' is distinct from v_new -> 'verification_frequency' then v_step := 11;
+    end if;
+    end if;
+  elsif tg_table_name = 'haccp_monitoring_logs' then
+    if tg_op = 'INSERT' and (v_new ->> 'within_limits')::boolean then return new; end if;
+    if tg_op = 'DELETE' and (v_old ->> 'within_limits')::boolean then return old; end if;
+    v_source_id := coalesce((v_new ->> 'ccp_id')::uuid, (v_old ->> 'ccp_id')::uuid);
+    select s.plan_id into v_plan_id
+      from public.haccp_ccps c
+      join public.haccp_hazards h on h.id = c.hazard_id and h.tenant_id = c.tenant_id
+      join public.haccp_process_steps s on s.id = h.step_id and s.tenant_id = h.tenant_id
+      where c.id = v_source_id and c.tenant_id = v_tenant_id;
+    v_step := 10;
+  end if;
+
+  if v_plan_id is not null then
+    update public.haccp_workflow_progress
+    set status = 'in_progress', validated_by = null, validated_at = null, updated_at = now()
+    where tenant_id = v_tenant_id and plan_id = v_plan_id
+      and methodology_step >= v_step and status in ('completed', 'validated');
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end;
+$$;
+create or replace function haccp_invalidate_methodology_detail_changes()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_step integer;
+begin
+  if old.team_members is distinct from new.team_members then v_step := 1; end if;
+  if (old.product_composition is distinct from new.product_composition
+    or old.product_packaging is distinct from new.product_packaging
+    or old.product_shelf_life is distinct from new.product_shelf_life
+    or old.product_storage_conditions is distinct from new.product_storage_conditions)
+    and (v_step is null or v_step > 2) then v_step := 2; end if;
+  if (old.flow_diagram_confirmed_at is distinct from new.flow_diagram_confirmed_at
+    or old.flow_diagram_confirmation_participants is distinct from new.flow_diagram_confirmation_participants
+    or old.flow_diagram_deviations is distinct from new.flow_diagram_deviations)
+    and (v_step is null or v_step > 5) then v_step := 5; end if;
+
+  if v_step is not null then
+    update public.haccp_workflow_progress
+    set status = 'in_progress', validated_by = null, validated_at = null, updated_at = now()
+    where tenant_id = new.tenant_id and plan_id = new.id
+      and methodology_step >= v_step and status in ('completed', 'validated');
+  end if;
+  return new;
+end;
+$$;
 alter table capas add column customer_satisfaction_survey_id uuid references customer_satisfaction_surveys (id) on delete set null;
 
 -- Résout le tenant_id de l'utilisateur authentifié (utilisé par les policies RLS).
@@ -1999,6 +2185,14 @@ create index idx_haccp_plan_revisions_tenant_id on haccp_plan_revisions (tenant_
 create index idx_haccp_plan_revisions_plan_id on haccp_plan_revisions (plan_id);
 create index idx_haccp_plan_links_tenant_id on haccp_plan_links (tenant_id);
 create index idx_haccp_plan_links_plan_id on haccp_plan_links (plan_id);
+create index idx_haccp_plan_audit_links_tenant_audit on haccp_plan_audit_links (tenant_id, audit_id);
+create index idx_haccp_plan_audit_links_tenant_plan on haccp_plan_audit_links (tenant_id, plan_id);
+create index idx_haccp_workflow_progress_tenant_plan on haccp_workflow_progress (tenant_id, plan_id);
+create index idx_haccp_workflow_overrides_tenant_plan_step on haccp_workflow_overrides (tenant_id, plan_id, methodology_step, created_at desc);
+create index idx_haccp_ai_suggestion_decisions_scope
+  on haccp_ai_suggestion_decisions (tenant_id, user_id, plan_id, methodology_step, generation_id, suggestion_index, created_at desc);
+revoke all on haccp_plan_audit_links from anon, authenticated;
+grant select, insert, delete on haccp_plan_audit_links to service_role;
 create index idx_supplier_documents_tenant_id on supplier_documents (tenant_id);
 create index idx_supplier_documents_supplier_id on supplier_documents (supplier_id);
 create index idx_supplier_documents_expires_on on supplier_documents (expires_on);
@@ -2190,6 +2384,24 @@ create trigger trg_haccp_hazards_updated_at before update on haccp_hazards
 
 create trigger trg_haccp_ccps_updated_at before update on haccp_ccps
   for each row execute function set_updated_at();
+
+create trigger trg_haccp_plans_invalidate_workflow after insert or update or delete on haccp_plans
+  for each row execute function haccp_invalidate_workflow_progress();
+
+create trigger trg_haccp_plans_invalidate_methodology_details after update on haccp_plans
+  for each row execute function haccp_invalidate_methodology_detail_changes();
+
+create trigger trg_haccp_process_steps_invalidate_workflow after insert or update or delete on haccp_process_steps
+  for each row execute function haccp_invalidate_workflow_progress();
+
+create trigger trg_haccp_hazards_invalidate_workflow after insert or update or delete on haccp_hazards
+  for each row execute function haccp_invalidate_workflow_progress();
+
+create trigger trg_haccp_ccps_invalidate_workflow after insert or update or delete on haccp_ccps
+  for each row execute function haccp_invalidate_workflow_progress();
+
+create trigger trg_haccp_monitoring_logs_invalidate_workflow after insert or update or delete on haccp_monitoring_logs
+  for each row execute function haccp_invalidate_workflow_progress();
 
 create trigger trg_suppliers_updated_at before update on suppliers
   for each row execute function set_updated_at();
@@ -2407,6 +2619,10 @@ alter table haccp_ccps enable row level security;
 alter table haccp_monitoring_logs enable row level security;
 alter table haccp_plan_revisions enable row level security;
 alter table haccp_plan_links enable row level security;
+alter table haccp_plan_audit_links enable row level security;
+alter table haccp_workflow_progress enable row level security;
+alter table haccp_workflow_overrides enable row level security;
+alter table haccp_ai_suggestion_decisions enable row level security;
 alter table supplier_documents enable row level security;
 alter table suppliers enable row level security;
 alter table supplier_evaluations enable row level security;
@@ -2590,6 +2806,26 @@ create policy haccp_plan_links_isolation on haccp_plan_links
   for all
   using (tenant_id = auth_tenant_id())
   with check (tenant_id = auth_tenant_id());
+
+create policy haccp_plan_audit_links_isolation on haccp_plan_audit_links
+  for all
+  using (tenant_id = auth_tenant_id())
+  with check (tenant_id = auth_tenant_id());
+
+create policy haccp_workflow_progress_isolation on haccp_workflow_progress
+  for all
+  using (tenant_id = auth_tenant_id())
+  with check (tenant_id = auth_tenant_id());
+
+create policy haccp_workflow_overrides_isolation on haccp_workflow_overrides
+  for all
+  using (tenant_id = auth_tenant_id())
+  with check (tenant_id = auth_tenant_id());
+
+create policy haccp_ai_suggestion_decisions_user_isolation on haccp_ai_suggestion_decisions
+  for all
+  using (tenant_id = auth_tenant_id() and user_id = auth.uid())
+  with check (tenant_id = auth_tenant_id() and user_id = auth.uid());
 
 create policy haccp_plans_isolation on haccp_plans
   for all

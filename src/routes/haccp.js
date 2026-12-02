@@ -1,10 +1,10 @@
 import { Router } from 'express';
 import { prepareAiResult, aiResultRoute, insertAiApplication } from '../services/aiGenerations.js';
-import { body, validationResult } from 'express-validator';
+import { body, param, validationResult } from 'express-validator';
 import { supabase } from '../services/supabase.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { requireMenuVisible } from '../middleware/menuVisibility.js';
-import { generateHaccpHazardSuggestion } from '../services/groq.js';
+import { generateHaccpHazardSuggestion, generateHaccpMethodologyAssistant } from '../services/groq.js';
 import { notifyCapaAssigned } from '../services/capaNotifications.js';
 import { buildHaccpAuditPdf } from '../services/haccpAuditPdf.js';
 import { fetchTenantLogoBuffer } from '../services/tenantLogo.js';
@@ -21,6 +21,7 @@ import { createRevision, describeRevisions } from '../services/haccpRevisions.js
 import {
   HACCP_LINK_KINDS,
   HACCP_LINK_KIND_KEYS,
+  HACCP_LINK_TABLES,
   fetchHaccpLinks,
   fetchTrainingCoverage,
   findHaccpLinkTarget,
@@ -31,8 +32,15 @@ import { buildHaccpAuditWord } from '../services/haccpAuditWord.js';
 import { buildHaccpCcpPdf } from '../services/haccpCcpPdf.js';
 import { buildHaccpRecordSheetPdf } from '../services/haccpRecordSheetPdf.js';
 import { loadEvidenceForRequest } from '../services/qmsEvidence.js';
+import { buildHaccpAssistantContext } from '../services/haccpAiAssistantContext.js';
 import { evidenceExportSelection } from '../middleware/evidenceExportSelection.js';
 import { hasGenericCategoryPermission, filterViewableByCategory, requireValidCategoryId } from '../middleware/genericCategoryPermissions.js';
+import {
+  buildHaccpWorkflowProgress,
+  getHaccpStepReadiness,
+  HACCP_METHOD_STEP_NUMBERS,
+  HACCP_WORKFLOW_STATUSES,
+} from '../services/haccpWorkflowProgress.js';
 
 const router = Router();
 
@@ -50,6 +58,14 @@ const PLAN_DOSSIER_FIELDS = [
   'validation_review_notes',
   'verification_review_notes',
 ];
+const PLAN_METHOD_TEXT_FIELDS = [
+  'product_composition',
+  'product_packaging',
+  'product_shelf_life',
+  'product_storage_conditions',
+  'flow_diagram_confirmation_participants',
+  'flow_diagram_deviations',
+];
 const CCP_OPERATIONAL_STATUSES = ['approved', 'legacy'];
 // Mêmes niveaux que capas.js (CAPA_LEVELS) — dupliqués ici comme dans risks.js/audits.js.
 const CAPA_LEVELS = ['low', 'medium', 'high', 'critical'];
@@ -58,6 +74,25 @@ function substantiveText(value, minLength = 8) {
   if (typeof value !== 'string') return false;
   const text = value.trim();
   return text.length >= minLength && !/^(?:n\/?a|none|tbd|todo|à compléter|a completer|non renseigné|non renseigne|à confirmer|a confirmer|aucun)$/i.test(text);
+}
+
+function validTeamMembers(value) {
+  return Array.isArray(value) && value.length <= 50 && value.every((member) =>
+    member && typeof member === 'object' && !Array.isArray(member)
+      && typeof member.name === 'string' && member.name.length <= 200
+      && typeof member.role === 'string' && member.role.length <= 200
+      && typeof member.competencies === 'string' && member.competencies.length <= 2000
+      && typeof member.is_responsible === 'boolean'
+  );
+}
+
+function normalizeTeamMembers(members) {
+  return members.map((member) => ({
+    name: member.name.trim(),
+    role: member.role.trim(),
+    competencies: member.competencies.trim(),
+    is_responsible: member.is_responsible,
+  }));
 }
 
 // Date yyyy-mm-dd dans `months` mois (le jour est ramené au dernier jour du mois cible si besoin).
@@ -75,6 +110,20 @@ router.use(requireAuth);
 router.use(requireMenuVisible('haccp'));
 
 const PLAN_SELECT = '*, service:services(id, name), category:categories(id, name, color, is_restricted, owner_user_id)';
+const HACCP_METHOD_STEP_INFO = [
+  { principle: 1, title: 'Constituer l’équipe HACCP' },
+  { principle: 1, title: 'Rassembler les données relatives au produit' },
+  { principle: 1, title: 'Identifier l’utilisation attendue' },
+  { principle: 1, title: 'Construire un diagramme de fabrication' },
+  { principle: 1, title: 'Confirmer le diagramme de fabrication' },
+  { principle: 1, title: 'Lister les dangers et les mesures préventives' },
+  { principle: 2, title: 'Déterminer le CCP' },
+  { principle: 3, title: 'Établir les limites critiques aux CCP' },
+  { principle: 4, title: 'Établir le système de surveillance des CCP' },
+  { principle: 5, title: 'Établir un plan d’actions correctives' },
+  { principle: 6, title: 'Vérifier' },
+  { principle: 7, title: 'Documenter' },
+];
 
 // GET /api/haccp/plans — liste tenant-wide, tous les rôles (même transparence que le registre
 // des risques/audits). Une catégorie explicitement restreinte peut limiter l'accès.
@@ -105,8 +154,43 @@ async function canManageHaccpCategory(req, categoryId) {
     userId: req.user.id,
     userRole: req.userRole,
     categoryId,
-    permission: 'manage',
+    permission: 'edit',
   });
+}
+
+async function loadWorkflowProgress(req, plan) {
+  const [progressResult, overridesResult, steps] = await Promise.all([
+    supabase.from('haccp_workflow_progress')
+      .select('methodology_step, status, validated_by, validated_at')
+      .eq('tenant_id', req.tenantId)
+      .eq('plan_id', plan.id),
+    supabase.from('haccp_workflow_overrides')
+      .select('methodology_step, reason, granted_by, created_at')
+      .eq('tenant_id', req.tenantId)
+      .eq('plan_id', plan.id)
+      .order('created_at', { ascending: false }),
+    loadPlanSteps(req.tenantId, plan),
+  ]);
+  if (progressResult.error || overridesResult.error) {
+    throw new Error('Impossible de récupérer la progression HACCP.');
+  }
+
+  const readinessByStep = Object.fromEntries(HACCP_METHOD_STEP_NUMBERS.map((stepNumber) => [
+    stepNumber,
+    getHaccpStepReadiness(plan, steps, stepNumber),
+  ]));
+  const latestOverrides = new Map();
+  for (const override of overridesResult.data) {
+    if (!latestOverrides.has(override.methodology_step)) latestOverrides.set(override.methodology_step, override);
+  }
+  return {
+    ...buildHaccpWorkflowProgress({
+      progressRows: progressResult.data,
+      overrideRows: [...latestOverrides.values()],
+      readinessByStep,
+    }),
+    overrides: [...latestOverrides.values()],
+  };
 }
 
 // GET /api/haccp/plans/:id — plan complet avec ses étapes, chacune avec ses dangers, chacun
@@ -170,6 +254,319 @@ router.get('/plans/:id', async (req, res) => {
   res.json({ ...plan, steps: withStatus, is_private_to_me: plan.category?.owner_user_id === req.user.id });
 });
 
+router.get('/plans/:id/workflow', async (req, res) => {
+  const plan = await findVisiblePlan(req, req.params.id);
+  if (!plan) return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+
+  try {
+    res.json(await loadWorkflowProgress(req, plan));
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Impossible de récupérer la progression HACCP.' });
+  }
+});
+
+router.post(
+  '/plans/:id/workflow/:stepNumber/status',
+  requireRole('admin', 'manager'),
+  [
+    param('stepNumber').isInt({ min: 1, max: 12 }).withMessage('Étape méthodologique invalide.'),
+    body('status').isIn(HACCP_WORKFLOW_STATUSES.filter((status) => status !== 'not_started'))
+      .withMessage('Statut d’étape invalide.'),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: errors.array()[0].msg, details: errors.array() });
+
+    const plan = await findVisiblePlan(req, req.params.id);
+    if (!plan || !(await canManageHaccpCategory(req, plan.category_id))) {
+      return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+    }
+    if (plan.status === 'archived') return res.status(409).json({ error: 'Un plan archivé ne peut pas modifier sa progression.' });
+
+    const stepNumber = Number(req.params.stepNumber);
+    const status = req.body.status;
+    let workflow;
+    try {
+      workflow = await loadWorkflowProgress(req, plan);
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Impossible de vérifier la progression HACCP.' });
+    }
+
+    const step = workflow.steps.find((item) => item.step_number === stepNumber);
+    if (step.locked) {
+      return res.status(409).json({ error: 'Validez les étapes précédentes ou demandez un déverrouillage exceptionnel à un administrateur.' });
+    }
+    const statusRank = { not_started: 0, in_progress: 1, completed: 2, validated: 3 };
+    if (statusRank[status] < statusRank[step.status]) {
+      return res.status(409).json({ error: 'Le statut ne peut pas être rétrogradé manuellement. Modifiez les données concernées pour relancer leur validation.' });
+    }
+    if (status !== 'in_progress' && !step.ready) {
+      return res.status(409).json({
+        error: 'Les éléments requis pour cette étape ne sont pas encore documentés.',
+        missing: step.missing,
+      });
+    }
+
+    const validated = status === 'validated';
+    const { error } = await supabase.from('haccp_workflow_progress').upsert({
+      tenant_id: req.tenantId,
+      plan_id: plan.id,
+      methodology_step: stepNumber,
+      status,
+      validated_by: validated ? req.user.id : null,
+      validated_at: validated ? new Date().toISOString() : null,
+      updated_by: req.user.id,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'plan_id,methodology_step' });
+    if (error) return res.status(500).json({ error: 'Impossible d’enregistrer le statut de cette étape.' });
+
+    try {
+      res.json(await loadWorkflowProgress(req, plan));
+    } catch (err) {
+      res.status(500).json({ error: err.message || 'Le statut est enregistré, mais la progression ne peut pas être actualisée.' });
+    }
+  }
+);
+
+router.post(
+  '/plans/:id/workflow/:stepNumber/unlock',
+  requireRole('admin'),
+  [
+    param('stepNumber').isInt({ min: 1, max: 12 }).withMessage('Étape méthodologique invalide.'),
+    body('reason').trim().isLength({ min: 8, max: 1000 }).withMessage('Une justification de 8 à 1 000 caractères est requise.'),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: errors.array()[0].msg, details: errors.array() });
+
+    const plan = await findVisiblePlan(req, req.params.id);
+    if (!plan || !(await canManageHaccpCategory(req, plan.category_id))) {
+      return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+    }
+    if (plan.status === 'archived') return res.status(409).json({ error: 'Un plan archivé ne peut pas être déverrouillé.' });
+
+    const { error } = await supabase.from('haccp_workflow_overrides').insert({
+      tenant_id: req.tenantId,
+      plan_id: plan.id,
+      methodology_step: Number(req.params.stepNumber),
+      reason: req.body.reason.trim(),
+      granted_by: req.user.id,
+    });
+    if (error) return res.status(500).json({ error: 'Impossible d’enregistrer le déverrouillage exceptionnel.' });
+
+    try {
+      res.status(201).json(await loadWorkflowProgress(req, plan));
+    } catch (err) {
+      res.status(500).json({ error: err.message || 'Le déverrouillage est enregistré, mais la progression ne peut pas être actualisée.' });
+    }
+  }
+);
+
+router.get(
+  '/plans/:id/assistant/:stepNumber/history',
+  requireRole('admin', 'manager'),
+  [param('stepNumber').isInt({ min: 1, max: 12 }).withMessage('Étape méthodologique invalide.')],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: errors.array()[0].msg });
+
+    const plan = await findVisiblePlan(req, req.params.id);
+    if (!plan || !(await canManageHaccpCategory(req, plan.category_id))) {
+      return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+    }
+
+    const stepNumber = Number(req.params.stepNumber);
+    const endpoint = `${req.baseUrl}/plans/${plan.id}/assistant/${stepNumber}`;
+    const { data: generations, error: generationError } = await supabase.from('ai_generations')
+      .select('id, input, result, created_at')
+      .eq('tenant_id', req.tenantId)
+      .eq('user_id', req.user.id)
+      .eq('endpoint', endpoint)
+      .eq('status', 'completed')
+      .contains('input', { planId: plan.id, stepNumber })
+      .order('created_at', { ascending: false })
+      .limit(20);
+    if (generationError) {
+      console.error('[haccp assistant] lecture de l’historique impossible :', generationError.message);
+      return res.status(503).json({ error: 'Impossible de charger l’historique de l’assistante HACCP.' });
+    }
+
+    const generationIds = generations.map((generation) => generation.id);
+    let decisions = [];
+    if (generationIds.length > 0) {
+      const { data, error } = await supabase.from('haccp_ai_suggestion_decisions')
+        .select('generation_id, suggestion_index, status, applied_text, created_at')
+        .eq('tenant_id', req.tenantId)
+        .eq('user_id', req.user.id)
+        .eq('plan_id', plan.id)
+        .eq('methodology_step', stepNumber)
+        .in('generation_id', generationIds)
+        .order('created_at', { ascending: true });
+      if (error) {
+        console.error('[haccp assistant] lecture des décisions impossible :', error.message);
+        return res.status(503).json({ error: 'Impossible de charger l’historique des décisions IA.' });
+      }
+      decisions = data;
+    }
+
+    const decisionsBySuggestion = new Map();
+    for (const decision of decisions) {
+      const key = `${decision.generation_id}:${decision.suggestion_index}`;
+      const history = decisionsBySuggestion.get(key) || [];
+      history.push(decision);
+      decisionsBySuggestion.set(key, history);
+    }
+
+    res.json(generations.reverse().map((generation) => ({
+      generation_id: generation.id,
+      question: generation.input.question,
+      answer: generation.result.answer,
+      uncertainty: generation.result.uncertainty,
+      prompt_version: generation.result.prompt_version,
+      created_at: generation.created_at,
+      suggestions: generation.result.suggestions.map((suggestion, suggestionIndex) => {
+        const history = decisionsBySuggestion.get(`${generation.id}:${suggestionIndex}`) || [];
+        return {
+          ...suggestion,
+          status: history.at(-1)?.status || 'proposed',
+          applied_text: history.at(-1)?.applied_text || null,
+          decision_history: history.map(({ status, applied_text, created_at }) => ({
+            status, applied_text, user_label: 'Vous', created_at,
+          })),
+        };
+      }),
+    })));
+  }
+);
+
+router.post(
+  '/plans/:id/assistant/:stepNumber/decisions',
+  requireRole('admin', 'manager'),
+  [
+    param('stepNumber').isInt({ min: 1, max: 12 }).withMessage('Étape méthodologique invalide.'),
+    body('generation_id').isUUID().withMessage('Génération IA invalide.'),
+    body('suggestion_index').isInt({ min: 0, max: 2 }).withMessage('Suggestion invalide.'),
+    body('status').isIn(['accepted', 'modified', 'rejected']).withMessage('Décision invalide.'),
+    body('applied_text').optional({ values: 'falsy' }).isString().trim().isLength({ max: 2000 }).withMessage('Texte appliqué invalide.'),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: errors.array()[0].msg });
+
+    const plan = await findVisiblePlan(req, req.params.id);
+    if (!plan || !(await canManageHaccpCategory(req, plan.category_id))) {
+      return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+    }
+    const stepNumber = Number(req.params.stepNumber);
+    const endpoint = `${req.baseUrl}/plans/${plan.id}/assistant/${stepNumber}`;
+    const { data: generation, error: generationError } = await supabase.from('ai_generations')
+      .select('id, input, result')
+      .eq('tenant_id', req.tenantId)
+      .eq('user_id', req.user.id)
+      .eq('endpoint', endpoint)
+      .eq('status', 'completed')
+      .eq('id', req.body.generation_id)
+      .maybeSingle();
+    if (generationError) {
+      console.error('[haccp assistant] vérification de la génération impossible :', generationError.message);
+      return res.status(503).json({ error: 'Impossible de vérifier cette suggestion IA.' });
+    }
+    if (!generation || generation.input?.planId !== plan.id || generation.input?.stepNumber !== stepNumber) {
+      return res.status(404).json({ error: 'Suggestion IA introuvable.' });
+    }
+    const suggestion = generation.result?.suggestions?.[Number(req.body.suggestion_index)];
+    if (!suggestion) return res.status(404).json({ error: 'Suggestion IA introuvable.' });
+
+    let appliedText = null;
+    if (req.body.status === 'accepted') appliedText = suggestion.text;
+    if (req.body.status === 'modified') {
+      appliedText = req.body.applied_text;
+      if (!appliedText || appliedText === suggestion.text) {
+        return res.status(400).json({ error: 'Une modification différente de la suggestion initiale est requise.' });
+      }
+    }
+    const { data, error } = await supabase.from('haccp_ai_suggestion_decisions').insert({
+      tenant_id: req.tenantId,
+      plan_id: plan.id,
+      user_id: req.user.id,
+      methodology_step: stepNumber,
+      generation_id: generation.id,
+      suggestion_index: Number(req.body.suggestion_index),
+      status: req.body.status,
+      applied_text: appliedText,
+    }).select('status, applied_text, created_at').single();
+    if (error) {
+      console.error('[haccp assistant] traçabilité de la décision impossible :', error.message);
+      return res.status(500).json({ error: 'Impossible d’enregistrer la décision sur cette suggestion.' });
+    }
+    res.status(201).json({ ...data, user_label: 'Vous' });
+  }
+);
+
+aiResultRoute(
+  router,
+  '/plans/:id/assistant/:stepNumber',
+  requireRole('admin', 'manager'),
+  [
+    param('stepNumber').isInt({ min: 1, max: 12 }).withMessage('Étape méthodologique invalide.'),
+    body('question').trim().isLength({ min: 1, max: 1500 }).withMessage('La question doit contenir au maximum 1 500 caractères.'),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: 'Données invalides.', details: errors.array() });
+
+    const plan = await findVisiblePlan(req, req.params.id);
+    if (!plan || !(await canManageHaccpCategory(req, plan.category_id))) {
+      return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+    }
+    const stepNumber = Number(req.params.stepNumber);
+    const stepInfo = HACCP_METHOD_STEP_INFO[stepNumber - 1];
+    let processSteps;
+    try {
+      processSteps = await loadPlanSteps(req.tenantId, plan);
+    } catch (err) {
+      return res.status(500).json({ error: err.message || 'Impossible de préparer le contexte HACCP.' });
+    }
+
+    req.body.planId = plan.id;
+    req.body.stepNumber = stepNumber;
+    if (!(await prepareAiResult(req, res, { suffix: req.body.question }))) return;
+
+    const endpoint = `${req.baseUrl}/plans/${plan.id}/assistant/${stepNumber}`;
+    const { data: previousGenerations, error: historyError } = await supabase.from('ai_generations')
+      .select('input, result')
+      .eq('tenant_id', req.tenantId)
+      .eq('user_id', req.user.id)
+      .eq('endpoint', endpoint)
+      .eq('status', 'completed')
+      .contains('input', { planId: plan.id, stepNumber })
+      .order('created_at', { ascending: false })
+      .limit(3);
+    if (historyError) {
+      console.error('[haccp assistant] lecture du contexte de discussion impossible :', historyError.message);
+      return res.status(503).json({ error: 'Impossible de préparer la discussion HACCP.' });
+    }
+
+    try {
+      const result = await generateHaccpMethodologyAssistant({
+        principleNumber: stepInfo.principle,
+        stepNumber,
+        stepTitle: stepInfo.title,
+        context: buildHaccpAssistantContext(plan, processSteps, stepNumber),
+        history: previousGenerations.reverse().map((item) => ({
+          question: typeof item.input?.question === 'string' ? item.input.question.slice(0, 1500) : '',
+          answer: typeof item.result?.answer === 'string' ? item.result.answer.slice(0, 2500) : '',
+        })),
+        question: req.body.question,
+      });
+      res.json(result);
+    } catch (err) {
+      console.error('[haccp assistant] génération impossible :', err.message);
+      res.status(503).json({ error: 'L’assistante HACCP est momentanément indisponible. Les données du plan n’ont pas été modifiées.' });
+    }
+  }
+);
+
 // POST /api/haccp/plans — admin/manager uniquement : la constitution d'un plan HACCP est une
 // activité de pilotage SMQ, comme pour les audits/risques.
 router.post(
@@ -181,6 +578,9 @@ router.post(
     body('scope').optional({ values: 'falsy' }).trim(),
     body('team').optional({ values: 'falsy' }).trim(),
     ...PLAN_DOSSIER_FIELDS.map((field) => body(field).optional({ nullable: true }).isString().trim().isLength({ max: 5000 }).withMessage(`${field} ne peut pas dépasser 5 000 caractères.`)),
+    ...PLAN_METHOD_TEXT_FIELDS.map((field) => body(field).optional({ nullable: true }).isString().trim().isLength({ max: 5000 }).withMessage(`${field} ne peut pas dépasser 5 000 caractères.`)),
+    body('team_members').optional({ nullable: true }).custom(validTeamMembers).withMessage('La composition de l’équipe est invalide.'),
+    body('flow_diagram_confirmed_at').optional({ nullable: true, values: 'falsy' }).isISO8601().withMessage('La date de confirmation du diagramme est invalide.'),
     body('service_id').optional({ values: 'falsy' }).isUUID().withMessage('Service invalide.'),
     body('status').optional({ values: 'falsy' }).isIn(PLAN_STATUSES).withMessage('Statut invalide.'),
     body('category_id').optional({ values: 'falsy' }).isUUID().withMessage('Catégorie invalide.'),
@@ -214,6 +614,9 @@ router.post(
         scope: scope || null,
         team: team || null,
         ...Object.fromEntries(PLAN_DOSSIER_FIELDS.map((field) => [field, req.body[field]?.trim() || null])),
+        ...Object.fromEntries(PLAN_METHOD_TEXT_FIELDS.map((field) => [field, req.body[field]?.trim() || null])),
+        team_members: Array.isArray(req.body.team_members) ? normalizeTeamMembers(req.body.team_members) : null,
+        flow_diagram_confirmed_at: req.body.flow_diagram_confirmed_at || null,
         service_id: serviceId || null,
         status: status || undefined,
         category_id: categoryId || null,
@@ -271,6 +674,9 @@ router.patch(
     body('scope').optional({ values: 'falsy' }).trim(),
     body('team').optional({ values: 'falsy' }).trim(),
     ...PLAN_DOSSIER_FIELDS.map((field) => body(field).optional({ nullable: true }).isString().trim().isLength({ max: 5000 }).withMessage(`${field} ne peut pas dépasser 5 000 caractères.`)),
+    ...PLAN_METHOD_TEXT_FIELDS.map((field) => body(field).optional({ nullable: true }).isString().trim().isLength({ max: 5000 }).withMessage(`${field} ne peut pas dépasser 5 000 caractères.`)),
+    body('team_members').optional({ nullable: true }).custom(validTeamMembers).withMessage('La composition de l’équipe est invalide.'),
+    body('flow_diagram_confirmed_at').optional({ nullable: true, values: 'falsy' }).isISO8601().withMessage('La date de confirmation du diagramme est invalide.'),
     body('service_id').optional({ nullable: true, values: 'falsy' }).isUUID().withMessage('Service invalide.'),
     body('status').optional().isIn(PLAN_STATUSES).withMessage('Statut invalide.'),
     body('category_id').optional({ nullable: true, values: 'falsy' }).isUUID().withMessage('Catégorie invalide.'),
@@ -289,6 +695,15 @@ router.patch(
     }
     for (const field of PLAN_DOSSIER_FIELDS) {
       if (field in req.body) update[field] = req.body[field]?.trim() || null;
+    }
+    for (const field of PLAN_METHOD_TEXT_FIELDS) {
+      if (field in req.body) update[field] = req.body[field]?.trim() || null;
+    }
+    if ('team_members' in req.body) {
+      update.team_members = Array.isArray(req.body.team_members) ? normalizeTeamMembers(req.body.team_members) : null;
+    }
+    if ('flow_diagram_confirmed_at' in req.body) {
+      update.flow_diagram_confirmed_at = req.body.flow_diagram_confirmed_at || null;
     }
     if ('service_id' in req.body) update.service_id = req.body.service_id || null;
     if ('category_id' in req.body) update.category_id = req.body.category_id || null;
@@ -725,7 +1140,7 @@ router.patch(
         userId: req.user.id,
         userRole: req.userRole,
         categoryId: hazardScope.step?.plan?.category_id,
-        permission: 'manage',
+        permission: 'edit',
       });
       if (!canManage) return res.status(404).json({ error: 'Danger introuvable.' });
     }
@@ -1878,14 +2293,16 @@ router.post(
   async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ error: errors.array()[0].msg, details: errors.array() });
-    if (!(await findVisiblePlan(req))) return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+    const plan = await findVisiblePlan(req);
+    if (!plan) return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+    if (!(await canManageHaccpCategory(req, plan.category_id))) return res.status(403).json({ error: 'Accès refusé.' });
 
     const { kind, ref_id: refId } = req.body;
     if (!(await findHaccpLinkTarget(req.tenantId, kind, refId, viewerOf(req)))) {
       return res.status(404).json({ error: `${HACCP_LINK_KINDS[kind].label} introuvable.` });
     }
     const { error } = await supabase
-      .from('haccp_plan_links')
+      .from(HACCP_LINK_TABLES[kind])
       .insert({ tenant_id: req.tenantId, plan_id: req.params.id, [HACCP_LINK_KINDS[kind].column]: refId, created_by: req.user.id });
     if (error?.code === '23505') return res.status(409).json({ error: 'Ce lien existe déjà.' });
     if (error) return res.status(500).json({ error: 'Impossible de créer le lien.' });
@@ -1894,7 +2311,19 @@ router.post(
 );
 
 router.delete('/plans/:id/links/:linkId', requireRole('admin', 'manager'), async (req, res) => {
-  if (!(await findVisiblePlan(req))) return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+  const plan = await findVisiblePlan(req);
+  if (!plan) return res.status(404).json({ error: 'Plan HACCP introuvable.' });
+  if (!(await canManageHaccpCategory(req, plan.category_id))) return res.status(403).json({ error: 'Accès refusé.' });
+
+  const auditLink = await supabase
+    .from(HACCP_LINK_TABLES.audit)
+    .delete({ count: 'exact' })
+    .eq('tenant_id', req.tenantId)
+    .eq('plan_id', req.params.id)
+    .eq('id', req.params.linkId);
+  if (auditLink.error) return res.status(500).json({ error: 'Impossible de supprimer le lien.' });
+  if (auditLink.count) return res.status(204).end();
+
   const { error, count } = await supabase.from('haccp_plan_links').delete({ count: 'exact' }).eq('tenant_id', req.tenantId).eq('plan_id', req.params.id).eq('id', req.params.linkId);
   if (error) return res.status(500).json({ error: 'Impossible de supprimer le lien.' });
   if (!count) return res.status(404).json({ error: 'Lien introuvable.' });
