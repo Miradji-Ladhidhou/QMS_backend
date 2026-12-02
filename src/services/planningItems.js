@@ -443,7 +443,8 @@ export async function fetchManagementReviewItems(tenantId, { userId, userRole })
   return items;
 }
 
-// Lignes de registres documentaires ayant une date d'échéance à suivre dans le planning
+// Les dates des lignes de registre sont des événements à afficher dans le planning, pas des
+// échéances à signaler en retard.
 export async function fetchRegisterItems(tenantId) {
   const { data, error } = await supabase
     .from('document_register_rows')
@@ -457,12 +458,13 @@ export async function fetchRegisterItems(tenantId) {
     const rawData = row.data || {};
     const defaultTitle = row.planning_title || Object.values(rawData)[0] || 'Ligne de registre';
     const registerPrefix = row.register?.title ? `[${row.register.title}] ` : '';
-    return withOverdue({
+    return {
       type: 'register',
       id: row.id,
       title: `${registerPrefix}${defaultTitle}`,
       date: row.planning_date,
       link: `/registers?register_id=${row.register_id}`,
-    });
+      is_overdue: false,
+    };
   });
 }

@@ -131,6 +131,7 @@ describe('Document Registers — Registres documentaires personnalisables', () =
     expect(registerItem).toBeDefined();
     expect(registerItem.title).toContain('Norme ISO 9001:2015');
     expect(registerItem.date).toBe('2026-10-20');
+    expect(registerItem.is_overdue).toBe(false);
 
     // 4. Télécharger l'export Excel
     const exportRes = await request(app)
