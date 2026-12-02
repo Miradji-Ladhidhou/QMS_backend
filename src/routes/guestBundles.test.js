@@ -91,6 +91,30 @@ describe('Invitations groupées avec un lot figé', () => {
     await request(app).get(`${publicPath(token)}/items/${item.id}`).set('Authorization', `Bearer ${access}`).expect(410);
   });
 
+  it('permet uniquement les modifications de champs explicitement autorisées', async () => {
+    const tenant = await fixture();
+    const record = await capa(tenant);
+    const created = await request(app).post('/api/shares/bundles').set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ ...invitation([selection('capa', record.id)]), can_edit: true }).expect(201);
+    const token = linkToken();
+    const { verified } = await unlock(token);
+    expect(verified.body.can_edit).toBe(true);
+    const itemId = verified.body.items[0].id;
+    await request(app).patch(`${publicPath(token)}/items/${itemId}`)
+      .set('Authorization', `Bearer ${verified.body.access_token}`).send({ title: 'Modifiée par le collaborateur' }).expect(200);
+    const updated = await request(app).get(`${publicPath(token)}/items/${itemId}`)
+      .set('Authorization', `Bearer ${verified.body.access_token}`);
+    expect(updated.body.resource.title).toBe('Modifiée par le collaborateur');
+    await request(app).patch(`${publicPath(token)}/items/${itemId}`)
+      .set('Authorization', `Bearer ${verified.body.access_token}`).send({ status: 'closed' }).expect(400);
+    await request(app).patch(`${publicPath(token)}/items/${itemId}`)
+      .set('Authorization', `Bearer ${verified.body.access_token}`).send({ severity: 'fatal' }).expect(400);
+    await request(app).patch(`/api/shares/bundles/${created.body.id}`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`).send({ can_edit: false }).expect(200);
+    await request(app).patch(`${publicPath(token)}/items/${itemId}`)
+      .set('Authorization', `Bearer ${verified.body.access_token}`).send({ title: 'Révoquée' }).expect(403);
+  });
+
   it('conserve le parcours des invitations individuelles', async () => {
     const tenant = await fixture();
     const record = await capa(tenant);
@@ -202,7 +226,7 @@ describe('Invitations groupées avec un lot figé', () => {
     const token = linkToken();
     const { access, verified } = await unlock(token);
     await request(app).patch(`${publicPath(token)}/items/${verified.body.items[0].id}`)
-      .set('Authorization', `Bearer ${access}`).send({ title: 'Modification interdite' }).expect(404);
+      .set('Authorization', `Bearer ${access}`).send({ title: 'Modification interdite' }).expect(403);
     const expired = await admin.from('guest_shares').update({ expires_at: new Date(Date.now() - 60000).toISOString() })
       .eq('id', created.body.id);
     expect(expired.error).toBeNull();

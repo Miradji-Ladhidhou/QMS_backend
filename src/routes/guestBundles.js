@@ -120,7 +120,7 @@ router.get('/', [
   if (!validationResult(req).isEmpty()) return res.status(400).json({ error: 'Pagination invalide.' });
   const offset = req.query.offset || 0;
   const { data, error } = await supabase.from('guest_shares')
-    .select('id, title, resource_type, resource_id, email, can_export, expires_at, revoked_at, created_at, guest_share_items(count)')
+    .select('id, title, resource_type, resource_id, email, can_edit, can_export, expires_at, revoked_at, created_at, guest_share_items(count)')
     .eq('tenant_id', req.tenantId)
     .order('created_at', { ascending: false }).order('id')
     .range(offset, offset + 19);
@@ -199,7 +199,6 @@ router.post('/', [
       if (batchError) throw new Error(`Création du partage interne impossible : ${batchError.message}`);
       return res.status(201).json({ recipient_type: subjectType, item_count: count });
     }
-    if (req.body.can_edit === true) return res.status(400).json({ error: 'Un invité sans compte ne peut pas modifier les données.' });
   const token = generateGuestToken();
   const email = normalizeGuestEmail(req.body.email);
   const expiresAt = new Date(Date.now() + req.body.expires_in_days * 86400000).toISOString();
@@ -210,7 +209,8 @@ router.post('/', [
   }).single();
   if (error) throw new Error(`Création de l'invitation groupée impossible : ${error.message}`);
   const { error: permissionError } = await supabase.from('guest_shares')
-    .update({ can_export: req.body.can_export === true }).eq('tenant_id', req.tenantId).eq('id', share.id);
+    .update({ can_edit: req.body.can_edit === true, can_export: req.body.can_export === true })
+    .eq('tenant_id', req.tenantId).eq('id', share.id);
   if (permissionError) {
     const { error: cleanupError } = await supabase.from('guest_shares').delete().eq('tenant_id', req.tenantId).eq('id', share.id);
     if (cleanupError) console.error('[guest-bundle] permission cleanup failed:', cleanupError.message);
@@ -218,8 +218,11 @@ router.post('/', [
   }
   const link = `${process.env.FRONTEND_URL}/guest/${token}`;
   try {
-    await sendEmail(email, 'Votre accès invité en lecture seule — QMS SaaS',
-      `<p>Vous avez reçu un accès temporaire en lecture seule au partage <strong>${escapeHtml(req.body.title)}</strong>.</p>
+    const guestAccessDescription = req.body.can_edit === true
+      ? 'un accès temporaire aux fiches sélectionnées, avec modification limitée aux champs autorisés'
+      : 'un accès temporaire en lecture seule aux fiches sélectionnées';
+    await sendEmail(email, 'Votre accès invité — QMS SaaS',
+      `<p>Vous avez reçu ${guestAccessDescription} dans le partage <strong>${escapeHtml(req.body.title)}</strong>.</p>
        <p>Ce lot contient ${items.length} élément(s). Aucun nouvel élément ne sera ajouté automatiquement.</p>
        <p>Ouvrez <a href="${escapeHtml(link)}">ce lien</a>, puis demandez votre code de vérification par email.</p>
        <p>L'accès expire le ${new Date(expiresAt).toLocaleDateString('fr-FR')} et peut être révoqué à tout moment.</p>`);
@@ -232,12 +235,17 @@ router.post('/', [
 });
 
 router.patch('/:id', [
-  body('can_export').isBoolean({ strict: true }).withMessage('Droit d’export invalide.'),
+  body('can_edit').optional().isBoolean({ strict: true }).withMessage('Droit de modification invalide.'),
+  body('can_export').optional().isBoolean({ strict: true }).withMessage('Droit d’export invalide.'),
 ], async (req, res) => {
-  if (!validationResult(req).isEmpty()) return res.status(400).json({ error: 'Droit d’export invalide.' });
+  if (!validationResult(req).isEmpty() || (!Object.hasOwn(req.body, 'can_edit') && !Object.hasOwn(req.body, 'can_export'))) {
+    return res.status(400).json({ error: 'Droit de partage invalide.' });
+  }
   if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: 'Identifiant invalide.' });
-  const { data, error } = await supabase.from('guest_shares').update({ can_export: req.body.can_export })
-    .eq('tenant_id', req.tenantId).eq('id', req.params.id).select('id, can_export').maybeSingle();
+  const { data, error } = await supabase.from('guest_shares').update({
+    ...(Object.hasOwn(req.body, 'can_edit') ? { can_edit: req.body.can_edit } : {}),
+    ...(Object.hasOwn(req.body, 'can_export') ? { can_export: req.body.can_export } : {}),
+  }).eq('tenant_id', req.tenantId).eq('id', req.params.id).select('id, can_edit, can_export').maybeSingle();
   if (error) throw new Error(`Mise à jour des droits invités impossible : ${error.message}`);
   if (!data) return res.status(404).json({ error: 'Partage introuvable.' });
   res.json(data);

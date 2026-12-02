@@ -242,7 +242,7 @@ describe('Partages centralisés et droits restrictifs', () => {
     await request(app).get(`${path}/export?item_id=${item.id}`).expect(401);
     await request(app).patch(`/api/shares/bundles/${created.body.id}`).set(auth(tenant.adminToken)).send({ can_export: false }).expect(200);
     await request(app).get(`${path}/export?item_id=${item.id}`).set(guestAuth).expect(403);
-    await share(tenant, items, { recipient_type: 'guest', email: 'guest@example.com', expires_in_days: 7, can_edit: true }).expect(400);
+    await share(tenant, items, { recipient_type: 'guest', email: 'guest@example.com', expires_in_days: 7, can_edit: true }).expect(201);
   });
 
   it('empêche un gestionnaire de retirer lui-même les restrictions administrateur', async () => {

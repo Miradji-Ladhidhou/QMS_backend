@@ -15,7 +15,12 @@ import {
   normalizeGuestEmail,
 } from '../services/guestSharing.js';
 import { SHAREABLE_RESOURCES } from '../services/shareableResources.js';
-import { readGuestBundleItems } from '../services/guestShareSelection.js';
+import {
+  editableGuestFields,
+  editableGuestOptions,
+  readGuestBundleItems,
+  validateGuestChanges,
+} from '../services/guestShareSelection.js';
 import { protectedFileUrl } from '../services/sharedFiles.js';
 
 const router = Router();
@@ -33,7 +38,7 @@ async function findGuestShare(token) {
   if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{20,100}$/.test(token)) return null;
   const { data, error } = await supabase
     .from('guest_shares')
-    .select('id, tenant_id, resource_type, resource_id, title, can_export, email, code_hash, code_expires_at, code_sends, code_sent_at, failed_attempts, access_token_hash, expires_at, revoked_at')
+    .select('id, tenant_id, resource_type, resource_id, title, can_edit, can_export, email, code_hash, code_expires_at, code_sends, code_sent_at, failed_attempts, access_token_hash, expires_at, revoked_at')
     .eq('token_hash', hashGuestToken(token))
     .maybeSingle();
   if (error) throw new Error(`Lecture du partage invité impossible : ${error.message}`);
@@ -331,9 +336,16 @@ router.post(
       access_token: accessToken,
       tenant_name: tenant.name,
       ...(share.resource_type
-        ? { resource_type: share.resource_type, resource }
-        : { title: share.title, items: resource }),
+        ? {
+          resource_type: share.resource_type, resource, resource_id: share.resource_id,
+          editable_fields: editableGuestFields(share.resource_type), editable_options: editableGuestOptions(share.resource_type),
+        }
+        : { title: share.title, items: resource.map((item) => ({
+          ...item, editable_fields: editableGuestFields(item.resource_type),
+          editable_options: editableGuestOptions(item.resource_type),
+        })) }),
       expires_at: share.expires_at,
+      can_edit: share.can_edit,
       can_export: share.can_export,
     });
   }
@@ -361,8 +373,16 @@ router.get('/:token/data', requireGuestSession, async (req, res) => {
   const { data: tenant, error } = await supabase.from('tenants').select('name').eq('id', share.tenant_id).single();
   if (error) throw new Error(`Lecture de l'entreprise pour le partage invité impossible : ${error.message}`);
   res.json({
-    tenant_name: tenant.name, expires_at: share.expires_at, can_export: share.can_export,
-    ...(share.resource_type ? { resource_type: share.resource_type, resource } : { title: share.title, items: resource }),
+    tenant_name: tenant.name, expires_at: share.expires_at, can_edit: share.can_edit, can_export: share.can_export,
+    ...(share.resource_type
+      ? {
+        resource_type: share.resource_type, resource, resource_id: share.resource_id,
+        editable_fields: editableGuestFields(share.resource_type), editable_options: editableGuestOptions(share.resource_type),
+      }
+      : { title: share.title, items: resource.map((item) => ({
+        ...item, editable_fields: editableGuestFields(item.resource_type),
+        editable_options: editableGuestOptions(item.resource_type),
+      })) }),
   });
 });
 
@@ -377,7 +397,42 @@ router.get('/:token/items/:id', requireGuestSession, async (req, res) => {
   if (!item) return res.status(404).json({ error: 'Élément absent de ce lot.' });
   const resource = await readSharedResource({ ...share, ...item });
   if (!resource) return res.status(404).json({ error: 'Cet élément a été supprimé et n’est plus disponible.' });
-  res.json({ resource_type: item.resource_type, resource, expires_at: share.expires_at, can_export: share.can_export });
+  res.json({
+    resource_type: item.resource_type, resource, item_id: item.id,
+    editable_fields: editableGuestFields(item.resource_type),
+    editable_options: editableGuestOptions(item.resource_type), expires_at: share.expires_at,
+    can_edit: share.can_edit, can_export: share.can_export,
+  });
+});
+
+router.patch('/:token/items/:id', requireGuestSession, async (req, res) => {
+  const share = req.guestShare;
+  if (!share.can_edit) return res.status(403).json({ error: 'Modification interdite pour ce partage.' });
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) {
+    return res.status(404).json({ error: 'Élément absent de ce lot.' });
+  }
+  let item;
+  if (share.resource_type) {
+    if (share.resource_id !== req.params.id) return res.status(404).json({ error: 'Élément absent de ce lot.' });
+    item = { resource_type: share.resource_type, resource_id: share.resource_id };
+  } else {
+    const { data, error: itemError } = await supabase.from('guest_share_items')
+      .select('resource_type, resource_id').eq('tenant_id', share.tenant_id)
+      .eq('guest_share_id', share.id).eq('id', req.params.id).maybeSingle();
+    if (itemError) throw new Error(`Lecture de l'élément du lot impossible : ${itemError.message}`);
+    if (!data) return res.status(404).json({ error: 'Élément absent de ce lot.' });
+    item = data;
+  }
+
+  const validation = validateGuestChanges(item.resource_type, req.body);
+  if (validation.error) return res.status(400).json({ error: validation.error });
+
+  const { data, error } = await supabase.from(SHAREABLE_RESOURCES[item.resource_type].table)
+    .update(validation.changes).eq('tenant_id', share.tenant_id).eq('id', item.resource_id)
+    .select(SHAREABLE_RESOURCES[item.resource_type].fields).maybeSingle();
+  if (error) throw new Error(`Mise à jour de la fiche partagée impossible : ${error.message}`);
+  if (!data) return res.status(404).json({ error: 'La fiche partagée n’existe plus.' });
+  res.json({ resource_type: item.resource_type, resource: data });
 });
 
 async function guestExportTarget(req, res) {

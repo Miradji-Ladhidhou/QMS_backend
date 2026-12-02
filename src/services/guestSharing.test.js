@@ -11,6 +11,7 @@ import {
 } from './guestSharing.js';
 import { APP_MODULES } from './appModules.js';
 import { SHAREABLE_RESOURCES } from './shareableResources.js';
+import { GUEST_EDITABLE_FIELDS, validateGuestChanges } from './guestShareSelection.js';
 
 let originalServiceKey;
 
@@ -59,5 +60,23 @@ describe('guest sharing credentials', () => {
     ]);
     const uncoveredModules = APP_MODULES.filter((module) => module !== 'dashboard' && !coveredModules.has(module));
     expect(uncoveredModules).toEqual([]);
+  });
+
+  it('only exposes editable guest fields present in the shared resource projection', () => {
+    for (const [resourceType, fields] of Object.entries(GUEST_EDITABLE_FIELDS)) {
+      const projectedFields = new Set(SHAREABLE_RESOURCES[resourceType].fields.split(',').map((field) => field.trim()));
+      expect(fields.every((field) => projectedFields.has(field)), resourceType).toBe(true);
+    }
+    expect(Object.keys(GUEST_EDITABLE_FIELDS).every((type) => Object.hasOwn(SHAREABLE_RESOURCES, type))).toBe(true);
+  });
+
+  it('validates guest edits against field types, required values, and enumerated choices', () => {
+    expect(validateGuestChanges('capa', { title: 'Titre', priority: 'critical' }).changes)
+      .toEqual({ title: 'Titre', priority: 'critical' });
+    expect(validateGuestChanges('capa', { title: 'Titre', priority: 'fatal' }).error).toBeTruthy();
+    expect(validateGuestChanges('risk', { likelihood: 6 }).error).toBeTruthy();
+    expect(validateGuestChanges('task', { recurrence_interval: 0 }).error).toBeTruthy();
+    expect(validateGuestChanges('document', { review_date: 'pas une date' }).error).toBeTruthy();
+    expect(validateGuestChanges('document', { title: '' }).error).toBeTruthy();
   });
 });
