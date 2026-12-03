@@ -18,6 +18,11 @@ import { readSharedResource } from './guestShares.js';
 import { getVisibleMenuKeys } from '../middleware/menuVisibility.js';
 import { selectionFields, selectionItem, SHAREABLE_RESOURCE_LABELS, filterShareableRecords, readGuestBundleItems } from '../services/guestShareSelection.js';
 import { resolveSharedTarget } from '../middleware/sharePermissions.js';
+import { fetchTenantLogoBuffer } from '../services/tenantLogo.js';
+import { buildListReportPdf } from '../services/listReportPdf.js';
+import { buildListReportXlsx } from '../services/listReportXlsx.js';
+import { buildListReportWord } from '../services/listReportWord.js';
+import { logActivity } from '../services/activityLog.js';
 
 const router = Router();
 
@@ -73,6 +78,10 @@ router.get(['/received/:type/:id', '/received/:type/:id/export'], async (req, re
   if (!Object.hasOwn(SHAREABLE_RESOURCES, type) || !/^[0-9a-f-]{36}$/i.test(id)) {
     return res.status(400).json({ error: 'Élément invalide.' });
   }
+  const format = req.query.format || 'json';
+  if (!['json', 'pdf', 'word', 'xlsx'].includes(format)) {
+    return res.status(400).json({ error: 'Format d’export invalide.' });
+  }
   const permissions = await getSharePermissions({ tenantId: req.tenantId, userId: req.user.id, userRole: req.userRole });
   const access = permissions.get(`${type}:${id}`);
   const visible = await getVisibleMenuKeys({ tenantId: req.tenantId, userId: req.user.id, userRole: 'admin' });
@@ -81,9 +90,52 @@ router.get(['/received/:type/:id', '/received/:type/:id/export'], async (req, re
   if (!resource) return res.status(404).json({ error: 'Élément supprimé.' });
   if (req.path.endsWith('/export')) {
     if (!access.can_export) return res.status(403).json({ error: 'Export interdit pour cet élément.' });
-    res.set('Content-Disposition', 'attachment; filename="donnees-partagees.json"');
     res.set('Cache-Control', 'no-store');
-    return res.json(resource);
+    if (format === 'json') {
+      res.set('Content-Disposition', 'attachment; filename="donnees-partagees.json"');
+      return res.json(resource);
+    }
+
+    const config = SHAREABLE_RESOURCES[type];
+    const resourceLabel = resource[config.labelField] || resource.title || resource.name;
+    const title = resourceLabel ? `${SHAREABLE_RESOURCE_LABELS[type]} — ${resourceLabel}` : SHAREABLE_RESOURCE_LABELS[type];
+    const columns = [{ key: 'field', label: 'Champ' }, { key: 'value', label: 'Valeur' }];
+    const rows = Object.entries(resource)
+      .filter(([, value]) => value !== null && value !== '')
+      .map(([field, value]) => ({
+        field: field.replaceAll('_', ' '),
+        value: typeof value === 'object' ? JSON.stringify(value) : typeof value === 'boolean' ? (value ? 'Oui' : 'Non') : String(value),
+      }));
+    const { data: tenant } = await supabase.from('tenants').select('name, logo_url').eq('id', req.tenantId).single();
+    const common = {
+      tenantName: tenant?.name,
+      title,
+      subtitle: 'Fiche partagée',
+      generatedBy: req.user.email,
+      columns,
+      rows,
+    };
+    const safeTitle = title.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9-]+/g, '-').replace(/^-|-$/g, '').toLowerCase() || 'fiche-partagee';
+    const extension = format === 'word' ? 'docx' : format;
+    res.set('Content-Disposition', `attachment; filename="${safeTitle}.${extension}"`);
+
+    let output;
+    if (format === 'pdf') {
+      const tenantLogo = await fetchTenantLogoBuffer(tenant?.logo_url);
+      output = await buildListReportPdf({ ...common, tenantLogo });
+      res.set('Content-Type', 'application/pdf');
+      await logActivity({ tenantId: req.tenantId, actorId: req.user.id, actorEmail: req.user.email, action: 'EXPORT_PDF', entityType: type, entityId: id, req });
+    } else if (format === 'word') {
+      const tenantLogo = await fetchTenantLogoBuffer(tenant?.logo_url);
+      output = await buildListReportWord({ ...common, tenantLogo });
+      res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+      await logActivity({ tenantId: req.tenantId, actorId: req.user.id, actorEmail: req.user.email, action: 'EXPORT_WORD', entityType: type, entityId: id, req });
+    } else {
+      output = Buffer.from(await buildListReportXlsx(common));
+      res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      await logActivity({ tenantId: req.tenantId, actorId: req.user.id, actorEmail: req.user.email, action: 'EXPORT_XLSX', entityType: type, entityId: id, req });
+    }
+    return res.send(output);
   }
   res.json({ resource, permissions: access });
 });

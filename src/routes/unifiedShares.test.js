@@ -86,6 +86,7 @@ describe('Partages centralisés et droits restrictifs', () => {
     expect(received.body.map((item) => item.resource_type).sort()).toEqual(['capa', 'document']);
     await request(app).get(`/api/shares/received/capa/${capa.id}`).set(auth(tenant.users[0].token)).expect(200);
     await request(app).get(`/api/shares/received/capa/${capa.id}/export`).set(auth(tenant.users[0].token)).expect(403);
+    await request(app).get(`/api/shares/received/capa/${capa.id}/export?format=pdf`).set(auth(tenant.users[0].token)).expect(403);
     await request(app).post('/api/shares/check-export').set(auth(tenant.users[0].token)).send({ path: `/capas/${capa.id}` }).expect(403);
     await request(app).post('/api/shares/check-export').set(auth(tenant.users[0].token)).send({ path: '/suppliers' }).expect(204);
     await share(tenant, [items[0], { resource_type: 'document', resource_id: randomUUID() }], { can_edit: true }).expect(404);
@@ -123,7 +124,15 @@ describe('Partages centralisés et droits restrictifs', () => {
     const memberAuth = auth(tenant.users[0].token);
     await request(app).patch(`/api/capas/${capa.id}`).set(memberAuth).send({ title: 'Modification autorisée' }).expect(200);
     await request(app).delete(`/api/capas/${capa.id}`).set(memberAuth).expect(403);
-    await request(app).get(`/api/shares/received/capa/${capa.id}/export`).set(memberAuth).expect(200);
+    await request(app).get(`/api/shares/received/capa/${capa.id}/export`).set(memberAuth)
+      .expect(200).expect('Content-Type', /application\/json/);
+    await request(app).get(`/api/shares/received/capa/${capa.id}/export?format=pdf`).set(memberAuth)
+      .expect(200).expect('Content-Type', 'application/pdf');
+    await request(app).get(`/api/shares/received/capa/${capa.id}/export?format=word`).set(memberAuth)
+      .expect(200).expect('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    await request(app).get(`/api/shares/received/capa/${capa.id}/export?format=xlsx`).set(memberAuth)
+      .expect(200).expect('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    await request(app).get(`/api/shares/received/capa/${capa.id}/export?format=unknown`).set(memberAuth).expect(400);
     await request(app).patch(`/api/capas/${capa.id}`).set(memberAuth).send({ effectiveness_verified: true, effectiveness_notes: 'Verdict' }).expect(403);
     await request(app).patch(`/api/capas/${capa.id}`).set(memberAuth).send({ status: 'closed' }).expect(403);
     await share(tenant, items, { can_edit: false, can_export: true }).expect(201);
