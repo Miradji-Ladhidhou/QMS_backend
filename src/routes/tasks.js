@@ -81,6 +81,8 @@ router.post(
     body('checklist').optional().custom(isValidChecklist).withMessage('Checklist invalide.'),
     body('recurrence').optional().isIn(RECURRENCES).withMessage('Récurrence invalide.'),
     body('recurrence_interval').optional().isInt({ min: 1 }).withMessage('Intervalle de récurrence invalide.'),
+    body('start_time').optional({ nullable: true }).matches(/^([01]\d|2[0-3]):[0-5]\d$/).withMessage('Heure invalide.'),
+    body('duration_minutes').optional({ nullable: true }).isInt({ min: 5, max: 1440 }).withMessage('Durée invalide.'),
   ],
   requireValidCategoryId('task'),
   async (req, res) => {
@@ -100,10 +102,15 @@ router.post(
       checklist,
       recurrence,
       recurrence_interval: recurrenceInterval,
+      start_time: startTime,
+      duration_minutes: durationMinutes,
     } = req.body;
 
     if (assignedTo && assignedEmployeeId) {
       return res.status(400).json({ error: "Choisissez un assigné, pas les deux à la fois." });
+    }
+    if (!startTime && durationMinutes != null) {
+      return res.status(400).json({ error: 'Une durée nécessite une heure de début.' });
     }
 
     const { data, error } = await supabase
@@ -120,6 +127,8 @@ router.post(
         checklist: checklist || [],
         recurrence: recurrence || 'none',
         recurrence_interval: recurrenceInterval || 1,
+        start_time: startTime || null,
+        duration_minutes: startTime ? durationMinutes || 60 : null,
         created_by: req.user.id,
       })
       .select(
@@ -187,6 +196,8 @@ router.patch(
     body('checklist').optional().custom(isValidChecklist).withMessage('Checklist invalide.'),
     body('recurrence').optional().isIn(RECURRENCES).withMessage('Récurrence invalide.'),
     body('recurrence_interval').optional().isInt({ min: 1 }).withMessage('Intervalle de récurrence invalide.'),
+    body('start_time').optional({ nullable: true }).matches(/^([01]\d|2[0-3]):[0-5]\d$/).withMessage('Heure invalide.'),
+    body('duration_minutes').optional({ nullable: true }).isInt({ min: 5, max: 1440 }).withMessage('Durée invalide.'),
   ],
   requireValidCategoryId('task'),
   async (req, res) => {
@@ -198,7 +209,7 @@ router.patch(
     const { data: existing, error: fetchError } = await supabase
       .from('tasks')
       .select(
-        'id, created_by, assigned_to, assigned_employee_id, category_id, title, description, due_date, status, priority, recurrence, recurrence_interval'
+        'id, created_by, assigned_to, assigned_employee_id, category_id, title, description, due_date, status, priority, recurrence, recurrence_interval, start_time, duration_minutes'
       )
       .eq('tenant_id', req.tenantId)
       .eq('id', req.params.id)
@@ -214,6 +225,10 @@ router.patch(
 
     if (req.body.assigned_to && req.body.assigned_employee_id) {
       return res.status(400).json({ error: "Choisissez un assigné, pas les deux à la fois." });
+    }
+    const resultingStartTime = 'start_time' in req.body ? req.body.start_time : existing.start_time;
+    if (!resultingStartTime && req.body.duration_minutes != null) {
+      return res.status(400).json({ error: 'Une durée nécessite une heure de début.' });
     }
 
     const update = {};
@@ -233,6 +248,12 @@ router.patch(
     if ('checklist' in req.body) update.checklist = req.body.checklist;
     if ('recurrence' in req.body) update.recurrence = req.body.recurrence;
     if ('recurrence_interval' in req.body) update.recurrence_interval = req.body.recurrence_interval;
+    if ('start_time' in req.body) {
+      update.start_time = req.body.start_time || null;
+      if (!update.start_time) update.duration_minutes = null;
+      else if (!('duration_minutes' in req.body) && existing.duration_minutes == null) update.duration_minutes = 60;
+    }
+    if ('duration_minutes' in req.body) update.duration_minutes = req.body.duration_minutes ?? null;
 
     if (Object.keys(update).length === 0) {
       return res.status(400).json({ error: 'Aucun champ à mettre à jour.' });
@@ -256,6 +277,8 @@ router.patch(
         checklist: [],
         recurrence: existing.recurrence,
         recurrence_interval: existing.recurrence_interval,
+        start_time: existing.start_time,
+        duration_minutes: existing.duration_minutes,
         created_by: req.user.id,
       });
       // Ne bloque jamais la clôture de la tâche courante pour cet échec : la clôture elle-même

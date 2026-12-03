@@ -45,6 +45,7 @@ import employeesRoutes from './routes/employees.js';
 import tasksRoutes from './routes/tasks.js';
 import dashboardRoutes from './routes/dashboard.js';
 import planningRoutes from './routes/planning.js';
+import calendarFeedRoutes from './routes/calendarFeed.js';
 import superAdminRoutes from './routes/superAdmin.js';
 import reportsRoutes from './routes/reports.js';
 import driveIntegrationRoutes from './routes/driveIntegration.js';
@@ -150,6 +151,7 @@ app.use('/api/employees', employeesRoutes);
 app.use('/api/tasks', tasksRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/planning', planningRoutes);
+app.use('/api/calendar-feed', calendarFeedRoutes);
 app.use('/api/super-admin', superAdminRoutes);
 app.use('/api/resources', resourcesRoutes);
 app.use('/api/evidence', evidenceRoutes);
@@ -169,7 +171,9 @@ app.use('/api/support', supportRoutes);
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
   // Le jeton d'un lien de QCM est dans l'adresse (/api/public/quiz/:token) : jamais dans les journaux.
-  const safeUrl = req.originalUrl.replace(/(\/api\/public\/(?:quiz|guest-shares|shared-files)\/)[^/?]+/, '$1[jeton]');
+  const safeUrl = req.originalUrl
+    .replace(/(\/api\/public\/(?:quiz|guest-shares|shared-files)\/)[^/?]+/, '$1[jeton]')
+    .replace(/(\/api\/calendar-feed\/)[^/?]+/, '$1[jeton]');
   console.error(`Erreur non gérée sur ${req.method} ${safeUrl} :`, err);
 
   if (err.type === 'entity.too.large' || err.code === 'LIMIT_FILE_SIZE') {

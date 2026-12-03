@@ -342,7 +342,7 @@ export async function fetchTaskItems(tenantId, { personalUserId, userId, userRol
   const { data, error } = await supabase
     .from('tasks')
     .select(
-      'id, title, due_date, assigned_to, created_by, category_id, priority, checklist, recurrence, category:categories(id, is_restricted), capa:capas(id, number)'
+      'id, title, due_date, start_time, duration_minutes, assigned_to, created_by, category_id, priority, checklist, recurrence, category:categories(id, is_restricted), capa:capas(id, number)'
     )
     .eq('tenant_id', tenantId)
     .eq('status', 'todo');
@@ -364,6 +364,8 @@ export async function fetchTaskItems(tenantId, { personalUserId, userId, userRol
       id: task.id,
       title: task.title,
       date: task.due_date,
+      start_time: task.start_time,
+      duration_minutes: task.duration_minutes,
       link: '/planning',
       created_by: task.created_by,
       assigned_to: task.assigned_to,

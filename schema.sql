@@ -1323,10 +1323,23 @@ create table user_notification_preferences (
   email_risk_review         boolean not null default true,
   email_haccp_alerts        boolean not null default true,
   email_supplier_alerts     boolean not null default true,
+  task_reminder_days        integer not null default 3 check (task_reminder_days in (0, 1, 3, 7, 14, 30)),
   digest_frequency          text not null default 'daily' check (digest_frequency in ('immediate', 'daily', 'weekly')),
   created_at                timestamptz not null default now(),
   updated_at                timestamptz not null default now()
 );
+
+create table user_calendar_feeds (
+  user_id         uuid primary key references users (id) on delete cascade,
+  tenant_id       uuid not null references tenants (id) on delete cascade,
+  token_hash      text not null unique,
+  encrypted_token text not null,
+  created_at      timestamptz not null default now(),
+  updated_at      timestamptz not null default now()
+);
+
+create trigger trg_user_calendar_feeds_updated_at before update on user_calendar_feeds
+  for each row execute function set_updated_at();
 
 -- Trace chaque email envoyé (job planifié ou déclenchement immédiat) : sert au debug
 -- et, via la contrainte unique ci-dessous, empêche physiquement de renvoyer la même
@@ -1602,6 +1615,8 @@ create table tasks (
   checklist             jsonb not null default '[]',
   recurrence            text not null default 'none' check (recurrence in ('none', 'daily', 'weekly', 'monthly', 'yearly')),
   recurrence_interval   integer not null default 1 check (recurrence_interval > 0),
+  start_time            time,
+  duration_minutes      integer check (duration_minutes is null or duration_minutes between 5 and 1440),
   created_at            timestamptz not null default now(),
   updated_at            timestamptz not null default now(),
   constraint tasks_assignee_check check (not (assigned_to is not null and assigned_employee_id is not null))
@@ -2276,6 +2291,7 @@ create index idx_document_acknowledgments_tenant_id on document_acknowledgments 
 create index idx_document_acknowledgments_document_id on document_acknowledgments (document_id);
 
 create index idx_user_notification_preferences_tenant_id on user_notification_preferences (tenant_id);
+create index idx_user_calendar_feeds_tenant_id on user_calendar_feeds (tenant_id);
 
 create index idx_notification_log_tenant_id on notification_log (tenant_id);
 create index idx_notification_log_user_id on notification_log (user_id);
@@ -2648,6 +2664,7 @@ alter table document_acknowledgments enable row level security;
 alter table document_registers enable row level security;
 alter table document_register_rows enable row level security;
 alter table user_notification_preferences enable row level security;
+alter table user_calendar_feeds enable row level security;
 alter table notification_log enable row level security;
 alter table notifications enable row level security;
 alter table groups enable row level security;
@@ -2976,6 +2993,11 @@ create policy user_notification_preferences_isolation on user_notification_prefe
   for all
   using (tenant_id = auth_tenant_id())
   with check (tenant_id = auth_tenant_id());
+
+create policy user_calendar_feeds_isolation on user_calendar_feeds
+  for all
+  using (tenant_id = auth_tenant_id() and user_id = auth.uid())
+  with check (tenant_id = auth_tenant_id() and user_id = auth.uid());
 
 create policy notification_log_isolation on notification_log
   for all

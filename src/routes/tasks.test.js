@@ -149,6 +149,67 @@ describe('Tasks — priorité et checklist', () => {
   });
 });
 
+describe('Tasks — horaires et durées', () => {
+  it('crée et modifie un créneau, et rejette une durée sans heure de début', async () => {
+    tenant = await createTenant();
+
+    const created = await request(app)
+      .post('/api/tasks')
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({
+        title: 'Audit fournisseur',
+        due_date: '2026-12-10',
+        start_time: '09:30',
+        duration_minutes: 90,
+      });
+
+    expect(created.status).toBe(201);
+    expect(created.body.start_time).toMatch(/^09:30/);
+    expect(created.body.duration_minutes).toBe(90);
+
+    const updated = await request(app)
+      .patch(`/api/tasks/${created.body.id}`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ start_time: '10:15', duration_minutes: 45 });
+    expect(updated.status).toBe(200);
+    expect(updated.body.start_time).toMatch(/^10:15/);
+    expect(updated.body.duration_minutes).toBe(45);
+
+    const invalid = await request(app)
+      .post('/api/tasks')
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ title: 'Durée sans horaire', due_date: '2026-12-10', duration_minutes: 30 });
+    expect(invalid.status).toBe(400);
+  });
+
+  it('recopie le créneau sur la prochaine tâche récurrente', async () => {
+    tenant = await createTenant();
+
+    const created = await request(app)
+      .post('/api/tasks')
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({
+        title: 'Contrôle quotidien',
+        due_date: '2026-12-10',
+        recurrence: 'daily',
+        start_time: '08:00',
+        duration_minutes: 30,
+      });
+    expect(created.status).toBe(201);
+
+    await request(app)
+      .patch(`/api/tasks/${created.body.id}`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ status: 'done' })
+      .expect(200);
+
+    const list = await request(app).get('/api/tasks').set('Authorization', `Bearer ${tenant.admin.token}`);
+    const next = list.body.find((task) => task.id !== created.body.id);
+    expect(next.start_time).toEqual(created.body.start_time);
+    expect(next.duration_minutes).toBe(30);
+  });
+});
+
 describe('Tasks — récurrence', () => {
   it('clôturer une tâche hebdomadaire recrée automatiquement la prochaine occurrence', async () => {
     tenant = await createTenant();

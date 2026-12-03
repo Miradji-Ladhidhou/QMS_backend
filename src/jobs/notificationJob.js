@@ -17,7 +17,7 @@ import {
 const REVIEW_WINDOW_DAYS = 30;
 const CAPA_WINDOW_DAYS = 7;
 const TRAINING_WINDOW_DAYS = 60;
-const TASK_WINDOW_DAYS = 3;
+const TASK_REMINDER_LOOKAHEAD_DAYS = 30;
 const APPROVAL_REMINDER_AFTER_DAYS = 3;
 
 function addDaysIso(days) {
@@ -98,19 +98,27 @@ export async function getTrainingAlerts(tenantId) {
   return [...latestByPair.values()].filter((record) => record.next_due_date <= windowEnd);
 }
 
-// Tâches manuelles à échéance sous 3 jours, avec un assigné (compte) — fenêtre plus courte que
-// CAPA car les tâches du planning sont par nature plus ponctuelles/à court terme.
+// Tâches manuelles assignées dont l'échéance tombe sous 30 jours. Le délai configuré par
+// chaque utilisateur est appliqué au moment de l'envoi, sans recharger la liste pour chaque
+// préférence.
 export async function getTaskAlerts(tenantId) {
   const { data, error } = await supabase
     .from('tasks')
-    .select('id, title, due_date, assigned_to')
+    .select('id, title, due_date, start_time, duration_minutes, assigned_to')
     .eq('tenant_id', tenantId)
     .eq('status', 'todo')
     .not('assigned_to', 'is', null)
-    .lte('due_date', addDaysIso(TASK_WINDOW_DAYS));
+    .lte('due_date', addDaysIso(TASK_REMINDER_LOOKAHEAD_DAYS));
 
   if (error) throw new Error(`Alertes tâches : ${error.message}`);
   return data;
+}
+
+export function isTaskReminderDue(dueDate, reminderDays, today = new Date().toISOString().slice(0, 10)) {
+  const dueTime = Date.parse(`${dueDate}T00:00:00Z`);
+  const todayTime = Date.parse(`${today}T00:00:00Z`);
+  if (!Number.isFinite(dueTime) || !Number.isFinite(todayTime)) return false;
+  return dueTime - todayTime <= Number(reminderDays) * 86400000;
 }
 
 // Approbations toujours en attente plus de 3 jours après l'ouverture du workflow — se répète
@@ -231,6 +239,12 @@ async function maybeSendDigestItem({
   const preferences = await getNotificationPreferences(userId);
   if (!preferences[prefField]) return;
   if (preferences.digest_frequency === 'weekly' && !weeklyRunToday) return;
+  if (
+    notificationType === 'task_due' &&
+    !isTaskReminderDue(variables.dueDate, preferences.task_reminder_days ?? 3)
+  ) {
+    return;
+  }
 
   const shouldSend = await markNotificationSent({ tenantId, userId, notificationType, referenceId });
   if (!shouldSend) return;
@@ -350,6 +364,7 @@ async function processTenant(tenantId) {
       variables: {
         taskTitle: task.title,
         dueDate: task.due_date,
+        dueTimeText: task.start_time ? ` à ${task.start_time.slice(0, 5)}` : '',
         taskUrl: `${frontendUrl}/planning`,
       },
       weeklyRunToday,
