@@ -100,6 +100,9 @@ router.get('/:moduleKey/:recordId', async (req, res) => {
 router.post('/:moduleKey/:recordId', upload.single('file'), async (req, res) => {
   const access = await loadAccessibleRecord(req, req.params.moduleKey);
   if (access.error) return res.status(access.status).json({ error: access.error });
+  if (req.params.moduleKey === 'haccp' && access.record.status === 'archived') {
+    return res.status(409).json({ error: 'Ce plan HACCP est archivé et ses preuves sont en lecture seule.' });
+  }
   if (!req.file) return res.status(400).json({ error: 'Choisissez une photo JPEG ou PNG (10 Mo maximum).' });
   const caption = String(req.body.caption || '').trim();
   if (caption.length > 300) return res.status(400).json({ error: 'La légende ne peut pas dépasser 300 caractères.' });
@@ -151,6 +154,9 @@ router.get('/:moduleKey/:recordId/:evidenceId/content', async (req, res) => {
 router.delete('/:moduleKey/:recordId/:evidenceId', async (req, res) => {
   const access = await loadAccessibleRecord(req, req.params.moduleKey);
   if (access.error) return res.status(access.status).json({ error: access.error });
+  if (req.params.moduleKey === 'haccp' && access.record.status === 'archived') {
+    return res.status(409).json({ error: 'Ce plan HACCP est archivé et ses preuves sont en lecture seule.' });
+  }
   const { data: evidence, error } = await supabase
     .from('qms_evidence_attachments')
     .select('id, drive_file_id, uploaded_by')

@@ -363,6 +363,48 @@ describe('PATCH /api/haccp/plans/:id — activation exige une analyse documenté
   });
 });
 
+describe('plans HACCP archivés — lecture seule', () => {
+  it('refuse les modifications du plan, des étapes et des relevés', async () => {
+    tenant = await createTenant();
+    const plan = await makePlan(tenant.admin.token);
+    const step = await makeStep(tenant.admin.token, plan.body.id);
+    const hazard = await makeHazard(tenant.admin.token, step.body.id);
+    await request(app)
+      .patch(`/api/haccp/hazards/${hazard.body.id}`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ is_significant: true })
+      .expect(200);
+    const ccp = await makeCcp(tenant.admin.token, hazard.body.id);
+
+    await request(app)
+      .patch(`/api/haccp/plans/${plan.body.id}`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ status: 'archived' })
+      .expect(200);
+
+    await request(app)
+      .patch(`/api/haccp/plans/${plan.body.id}`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ title: 'Modification interdite' })
+      .expect(409);
+    await request(app)
+      .post(`/api/haccp/plans/${plan.body.id}/steps`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ name: 'Nouvelle étape' })
+      .expect(409);
+    await request(app)
+      .post(`/api/haccp/ccps/${ccp.body.id}/monitoring-logs`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .send({ recorded_value: '92°C', within_limits: true })
+      .expect(409);
+
+    await request(app)
+      .get(`/api/haccp/plans/${plan.body.id}`)
+      .set('Authorization', `Bearer ${tenant.admin.token}`)
+      .expect(200);
+  });
+});
+
 describe('DELETE /api/haccp/plans/:id — cascade sur étapes/dangers/CCP/surveillance', () => {
   it('supprime tout le sous-arbre, la CAPA liée survit avec haccp_monitoring_log_id à null', async () => {
     tenant = await createTenant();

@@ -113,7 +113,9 @@ export function buildHaccpWorkflowProgress({ progressRows = [], overrideRows = [
     const unlockedByOverride = overriddenSteps.has(stepNumber);
     const locked = !previousStepsValidated && !unlockedByOverride;
     const storedStatus = progress?.status || 'not_started';
-    const status = storedStatus === 'validated' && locked ? 'in_progress' : storedStatus;
+    const invalidated = ['completed', 'validated'].includes(storedStatus)
+      && ((readinessByStep[stepNumber] && !readiness.ready) || locked);
+    const status = invalidated ? 'in_progress' : storedStatus;
     steps.push({
       step_number: stepNumber,
       status,

@@ -66,6 +66,12 @@ const PLAN_METHOD_TEXT_FIELDS = [
   'flow_diagram_confirmation_participants',
   'flow_diagram_deviations',
 ];
+const PRODUCT_DETAIL_FIELDS = [
+  'product_composition',
+  'product_packaging',
+  'product_shelf_life',
+  'product_storage_conditions',
+];
 const CCP_OPERATIONAL_STATUSES = ['approved', 'legacy'];
 // Mêmes niveaux que capas.js (CAPA_LEVELS) — dupliqués ici comme dans risks.js/audits.js.
 const CAPA_LEVELS = ['low', 'medium', 'high', 'critical'];
@@ -74,6 +80,24 @@ function substantiveText(value, minLength = 8) {
   if (typeof value !== 'string') return false;
   const text = value.trim();
   return text.length >= minLength && !/^(?:n\/?a|none|tbd|todo|à compléter|a completer|non renseigné|non renseigne|à confirmer|a confirmer|aucun)$/i.test(text);
+}
+
+function hasHaccpTeam(plan) {
+  return Boolean(plan.team?.trim()) || (Array.isArray(plan.team_members) && plan.team_members.some((member) =>
+    member.name?.trim() && member.role?.trim() && member.competencies?.trim() && member.is_responsible
+  ));
+}
+
+function hasProductCharacteristics(plan) {
+  return substantiveText(plan.product_characteristics) || PRODUCT_DETAIL_FIELDS.every((field) => substantiveText(plan[field]));
+}
+
+function hasFlowDiagramConfirmation(plan) {
+  return substantiveText(plan.flow_diagram_verification) || (
+    Boolean(plan.flow_diagram_confirmed_at) &&
+    substantiveText(plan.flow_diagram_confirmation_participants) &&
+    substantiveText(plan.flow_diagram_deviations)
+  );
 }
 
 function validTeamMembers(value) {
@@ -108,6 +132,82 @@ function addMonthsIso(months) {
 
 router.use(requireAuth);
 router.use(requireMenuVisible('haccp'));
+
+router.use(async (req, res, next) => {
+  if (!['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) return next();
+
+  const parts = req.path.split('/').filter(Boolean);
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const isUuid = (value) => typeof value === 'string' && uuidPattern.test(value);
+  const firstRelated = (value) => (Array.isArray(value) ? value[0] : value);
+  let planId = null;
+  let lookupError = null;
+
+  if (parts[0] === 'plans' && ['bulk', 'bulk-category'].includes(parts[1])) {
+    if (Array.isArray(req.body?.ids) && req.body.ids.length > 0) {
+      const { data, error } = await supabase
+        .from('haccp_plans')
+        .select('id')
+        .eq('tenant_id', req.tenantId)
+        .eq('status', 'archived')
+        .in('id', req.body.ids)
+        .limit(1);
+      lookupError = error;
+      if (data?.length) return res.status(409).json({ error: 'Un plan archivé est en lecture seule.' });
+    }
+  } else if (parts[0] === 'plans' && isUuid(parts[1])) {
+    planId = parts[1];
+  } else if (parts[0] === 'steps' && isUuid(parts[1])) {
+    const { data, error } = await supabase
+      .from('haccp_process_steps')
+      .select('plan_id')
+      .eq('tenant_id', req.tenantId)
+      .eq('id', parts[1])
+      .maybeSingle();
+    planId = data?.plan_id || null;
+    lookupError = error;
+  } else if (parts[0] === 'hazards' && isUuid(parts[1])) {
+    const { data, error } = await supabase
+      .from('haccp_hazards')
+      .select('step:haccp_process_steps(plan_id)')
+      .eq('tenant_id', req.tenantId)
+      .eq('id', parts[1])
+      .maybeSingle();
+    planId = firstRelated(data?.step)?.plan_id || null;
+    lookupError = error;
+  } else if (parts[0] === 'ccps' && isUuid(parts[1])) {
+    const { data, error } = await supabase
+      .from('haccp_ccps')
+      .select('hazard:haccp_hazards(step:haccp_process_steps(plan_id))')
+      .eq('tenant_id', req.tenantId)
+      .eq('id', parts[1])
+      .maybeSingle();
+    planId = firstRelated(firstRelated(data?.hazard)?.step)?.plan_id || null;
+    lookupError = error;
+  } else if (parts[0] === 'monitoring-logs' && isUuid(parts[1])) {
+    const { data, error } = await supabase
+      .from('haccp_monitoring_logs')
+      .select('ccp:haccp_ccps(hazard:haccp_hazards(step:haccp_process_steps(plan_id)))')
+      .eq('tenant_id', req.tenantId)
+      .eq('id', parts[1])
+      .maybeSingle();
+    planId = firstRelated(firstRelated(firstRelated(data?.ccp)?.hazard)?.step)?.plan_id || null;
+    lookupError = error;
+  }
+
+  if (lookupError) return res.status(500).json({ error: 'Impossible de vérifier le statut du plan HACCP.' });
+  if (!planId) return next();
+
+  const { data: plan, error } = await supabase
+    .from('haccp_plans')
+    .select('status')
+    .eq('tenant_id', req.tenantId)
+    .eq('id', planId)
+    .maybeSingle();
+  if (error) return res.status(500).json({ error: 'Impossible de vérifier le statut du plan HACCP.' });
+  if (plan?.status === 'archived') return res.status(409).json({ error: 'Ce plan HACCP est archivé et en lecture seule.' });
+  return next();
+});
 
 const PLAN_SELECT = '*, service:services(id, name), category:categories(id, name, color, is_restricted, owner_user_id)';
 const HACCP_METHOD_STEP_INFO = [
@@ -732,9 +832,14 @@ router.patch(
       if (stepIds.length === 0) {
         return res.status(400).json({ error: 'Ajoutez les étapes du procédé et leur analyse des dangers avant d’activer ce plan.' });
       }
-      const missingDossier = PLAN_DOSSIER_FIELDS.filter((field) =>
-        field !== 'no_ccp_justification' && !substantiveText(candidatePlan[field])
-      );
+      const alternativeFields = new Set(['no_ccp_justification', 'product_characteristics', 'flow_diagram_verification']);
+      const missingDossier = [
+        ...['product_description', 'scope'].filter((field) => !substantiveText(candidatePlan[field])),
+        ...(!hasHaccpTeam(candidatePlan) ? ['team'] : []),
+        ...PLAN_DOSSIER_FIELDS.filter((field) => !alternativeFields.has(field) && !substantiveText(candidatePlan[field])),
+        ...(!hasProductCharacteristics(candidatePlan) ? ['product_characteristics'] : []),
+        ...(!hasFlowDiagramConfirmation(candidatePlan) ? ['flow_diagram_verification'] : []),
+      ];
       if (missingDossier.length > 0) {
         return res.status(400).json({ error: 'Complétez le dossier préliminaire, les preuves du diagramme de fabrication et les notes distinctes de revue de validation et de vérification avant activation.', missing_fields: missingDossier });
       }

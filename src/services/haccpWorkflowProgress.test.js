@@ -34,6 +34,22 @@ describe('Progression chronologique HACCP', () => {
     expect(result.steps[4].locked).toBe(true);
   });
 
+  it('retire une validation lorsque les données requises ne sont plus prêtes', () => {
+    const progressRows = Array.from({ length: 8 }, (_, index) => progress(index + 1));
+    const readinessByStep = Object.fromEntries(
+      Array.from({ length: 12 }, (_, index) => [index + 1, { ready: true, missing: [] }])
+    );
+    readinessByStep[8] = { ready: false, missing: ['no_ccp_justification'] };
+
+    const result = buildHaccpWorkflowProgress({ progressRows, readinessByStep });
+
+    expect(result.steps[7]).toMatchObject({
+      status: 'in_progress',
+      ready: false,
+      missing: ['no_ccp_justification'],
+    });
+  });
+
   it('calcule la complétude d’après les données historiques sans les valider automatiquement', () => {
     const plan = {
       team: 'Équipe HACCP',
