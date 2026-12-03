@@ -19,9 +19,14 @@ import {
   editableGuestFields,
   editableGuestOptions,
   readGuestBundleItems,
+  SHAREABLE_RESOURCE_LABELS,
   validateGuestChanges,
 } from '../services/guestShareSelection.js';
 import { protectedFileUrl } from '../services/sharedFiles.js';
+import { fetchTenantLogoBuffer } from '../services/tenantLogo.js';
+import { buildListReportPdf } from '../services/listReportPdf.js';
+import { buildListReportXlsx } from '../services/listReportXlsx.js';
+import { buildListReportWord } from '../services/listReportWord.js';
 
 const router = Router();
 function noStore(_req, res, next) {
@@ -457,10 +462,69 @@ async function guestExportTarget(req, res) {
 router.get('/:token/export', requireGuestSession, async (req, res) => {
   const target = await guestExportTarget(req, res);
   if (!target) return;
+  const format = req.query.format || 'json';
+  if (!['json', 'pdf', 'word', 'xlsx'].includes(format)) {
+    return res.status(400).json({ error: 'Format d’export invalide.' });
+  }
   const resource = await readSharedResource(target);
   if (!resource) return res.status(404).json({ error: 'Élément supprimé.' });
-  res.set('Content-Disposition', 'attachment; filename="donnees-partagees.json"');
-  res.json({ resource_type: target.resource_type, resource });
+  res.set('Cache-Control', 'no-store');
+  if (format === 'json') {
+    res.set('Content-Disposition', 'attachment; filename="donnees-partagees.json"');
+    return res.json({ resource_type: target.resource_type, resource });
+  }
+
+  const config = SHAREABLE_RESOURCES[target.resource_type];
+  const resourceLabel = resource[config.labelField] || resource.title || resource.name || resource.full_name || resource.customer_name;
+  const title = resourceLabel
+    ? `${SHAREABLE_RESOURCE_LABELS[target.resource_type]} — ${resourceLabel}`
+    : SHAREABLE_RESOURCE_LABELS[target.resource_type];
+  const hiddenFields = new Set(['id', 'tenant_id', 'created_by', 'assigned_to']);
+  const sanitizeValue = (value) => {
+    if (Array.isArray(value)) return value.map(sanitizeValue);
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value)
+        .filter(([field]) => !hiddenFields.has(field))
+        .map(([field, nestedValue]) => [field, sanitizeValue(nestedValue)]));
+    }
+    return value;
+  };
+  const columns = [{ key: 'field', label: 'Champ' }, { key: 'value', label: 'Valeur' }];
+  const rows = Object.entries(resource)
+    .filter(([field, value]) => !hiddenFields.has(field) && value !== null && value !== '')
+    .map(([field, value]) => ({
+      field: field.replaceAll('_', ' '),
+      value: typeof value === 'object'
+        ? JSON.stringify(sanitizeValue(value), null, 2)
+        : typeof value === 'boolean' ? (value ? 'Oui' : 'Non') : String(value),
+    }));
+  const { data: tenant } = await supabase.from('tenants').select('name, logo_url').eq('id', target.tenant_id).single();
+  const common = {
+    tenantName: tenant?.name,
+    title,
+    subtitle: 'Fiche partagée',
+    generatedBy: 'Accès invité',
+    columns,
+    rows,
+  };
+  const safeTitle = title.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9-]+/g, '-').replace(/^-|-$/g, '').toLowerCase() || 'fiche-partagee';
+  const extension = format === 'word' ? 'docx' : format;
+  res.set('Content-Disposition', `attachment; filename="${safeTitle}.${extension}"`);
+
+  let output;
+  if (format === 'pdf') {
+    const tenantLogo = await fetchTenantLogoBuffer(tenant?.logo_url);
+    output = await buildListReportPdf({ ...common, tenantLogo });
+    res.set('Content-Type', 'application/pdf');
+  } else if (format === 'word') {
+    const tenantLogo = await fetchTenantLogoBuffer(tenant?.logo_url);
+    output = await buildListReportWord({ ...common, tenantLogo });
+    res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+  } else {
+    output = Buffer.from(await buildListReportXlsx(common));
+    res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  }
+  return res.send(output);
 });
 
 router.get('/:token/download', requireGuestSession, async (req, res) => {

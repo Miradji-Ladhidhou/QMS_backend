@@ -247,10 +247,18 @@ describe('Partages centralisés et droits restrictifs', () => {
     expect(verified.body.can_export).toBe(true);
     const result = await request(app).get(`${path}/export?item_id=${item.id}`).set(guestAuth).expect(200);
     expect(result.body.resource.title).toBe(capa.title);
+    await request(app).get(`${path}/export?item_id=${item.id}&format=pdf`).set(guestAuth)
+      .expect(200).expect('Content-Type', 'application/pdf');
+    await request(app).get(`${path}/export?item_id=${item.id}&format=word`).set(guestAuth)
+      .expect(200).expect('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    await request(app).get(`${path}/export?item_id=${item.id}&format=xlsx`).set(guestAuth)
+      .expect(200).expect('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    await request(app).get(`${path}/export?item_id=${item.id}&format=unknown`).set(guestAuth).expect(400);
     await request(app).get(`${path}/export?item_id=${randomUUID()}`).set(guestAuth).expect(404);
     await request(app).get(`${path}/export?item_id=${item.id}`).expect(401);
     await request(app).patch(`/api/shares/bundles/${created.body.id}`).set(auth(tenant.adminToken)).send({ can_export: false }).expect(200);
     await request(app).get(`${path}/export?item_id=${item.id}`).set(guestAuth).expect(403);
+    await request(app).get(`${path}/export?item_id=${item.id}&format=pdf`).set(guestAuth).expect(403);
     await share(tenant, items, { recipient_type: 'guest', email: 'guest@example.com', expires_in_days: 7, can_edit: true }).expect(201);
   });
 
